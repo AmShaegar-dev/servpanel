@@ -4924,10 +4924,14 @@ if [ -s "$RU_ZONE" ]; then
     ipset create ru hash:net -exist
     ipset create ru_tmp hash:net -exist
     ipset flush ru_tmp
-    while read -r net; do [ -n "$net" ] && ipset add ru_tmp "$net" -exist; done < "$RU_ZONE"
-    if [ -n "$EXTRA_RU_NETS" ]; then
-        while read -r net; do [ -n "$net" ] && ipset add ru_tmp "$net" -exist; done <<< "$EXTRA_RU_NETS"
-    fi
+    {
+        awk 'NF { print "add ru_tmp " $0 " -exist" }' "$RU_ZONE"
+        if [ -n "$EXTRA_RU_NETS" ]; then
+            set -f
+            for net in $EXTRA_RU_NETS; do printf 'add ru_tmp %s -exist\\n' "$net"; done
+            set +f
+        fi
+    } | ipset restore -exist
     ipset swap ru_tmp ru
     ipset destroy ru_tmp
 fi
@@ -6280,9 +6284,7 @@ fi
 ipset create ru_block hash:net -exist
 ipset create ru_tmp hash:net -exist
 ipset flush ru_tmp
-while read -r net; do
-  [ -n "$net" ] && ipset add ru_tmp "$net" -exist
-done < "$RU_ZONE"
+awk 'NF { print "add ru_tmp " $0 " -exist" }' "$RU_ZONE" | ipset restore -exist
 ipset swap ru_tmp ru_block
 ipset destroy ru_tmp
 
@@ -7055,7 +7057,7 @@ async function installRouting(ifaces, extraRuNets) {
         sh("sudo", ["systemctl", "enable", "--now", "awg-quick@awg1"]);
         try { sh("sleep", ["2"]); } catch (e) { /* ignore */ }
         sh("sudo", ["systemctl", "enable", "--now", "awg-routing.timer"]);
-        try { sh("sudo", ["systemctl", "start", "awg-routing.service"]); } catch (e) { /* уже применено */ }
+        try { sh("sudo", ["systemctl", "start", "--no-block", "awg-routing.service"]); } catch (e) { /* уже применено */ }
         return { script, out, endpoint: plan };
     } catch (e) {
         try { sh("sudo", ["systemctl", "stop", "awg-quick@awg1"]); } catch (err) { /* ignore */ }
@@ -7145,10 +7147,14 @@ if [ -s "$RU_ZONE" ]; then
     ipset create ru hash:net -exist
     ipset create ru_tmp hash:net -exist
     ipset flush ru_tmp
-    while read -r net; do [ -n "$net" ] && ipset add ru_tmp "$net" -exist; done < "$RU_ZONE"
-    if [ -n "$EXTRA_RU_NETS" ]; then
-        while read -r net; do [ -n "$net" ] && ipset add ru_tmp "$net" -exist; done <<< "$EXTRA_RU_NETS"
-    fi
+    {
+        awk 'NF { print "add ru_tmp " $0 " -exist" }' "$RU_ZONE"
+        if [ -n "$EXTRA_RU_NETS" ]; then
+            set -f
+            for net in $EXTRA_RU_NETS; do printf 'add ru_tmp %s -exist\\n' "$net"; done
+            set +f
+        fi
+    } | ipset restore -exist
     ipset swap ru_tmp ru
     ipset destroy ru_tmp
 fi
@@ -7314,7 +7320,7 @@ async function cascadeBalanceApply() {
     cascadeBalanceSig = exits.filter(e => e.healthy).map(e => e.id).join(',') + '|' + JSON.stringify(plan.assignments) +
         '|' + (state.method || 'clients') + '|' + JSON.stringify(state.capacities || {});
     sh('sudo', ['systemctl', 'enable', '--now', 'awg-routing.timer']);
-    try { sh('sudo', ['systemctl', 'start', 'awg-routing.service']); } catch (e) { /* уже применено */ }
+    try { sh('sudo', ['systemctl', 'start', '--no-block', 'awg-routing.service']); } catch (e) { /* уже применено */ }
     cascadeExitCache = { at: 0, exits: [] };
     const status = cascadeBalanceStatus(true);
     status.proxy = proxy;
