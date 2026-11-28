@@ -240,6 +240,22 @@ cascade_fix_endpoint_ru() {
     systemctl restart awg-quick@awg1 >/dev/null 2>&1 || true
     return 0
 }
+# server_public.key — кэш публичного ключа сервера для генератора клиентов.
+# Если awg0.conf заменён (каскад, восстановление), кэш может остаться старым:
+# клиенты получат чужой PublicKey и handshake молча не поднимется.
+sync_server_public_key() {
+    local conf=/etc/amnezia/amneziawg/awg0.conf key pub
+    [ -f "$conf" ] || return 0
+    command -v awg >/dev/null 2>&1 || return 0
+    key="$(awk -F'=' '/^[[:space:]]*PrivateKey/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$conf")"
+    [ -n "$key" ] || return 0
+    pub="$(printf '%s' "$key" | awg pubkey 2>/dev/null | tr -d '[:space:]')"
+    [ -n "$pub" ] || return 0
+    mkdir -p /root/awg
+    printf '%s\n' "$pub" > /root/awg/server_public.key
+    chmod 600 /root/awg/server_public.key
+}
+
 echo "Скачиваем оригинальный скрипт AmneziaWG..."
 curl -fsSL "$INSTALLER_URL" -o /root/install_amneziawg.sh
 chmod +x /root/install_amneziawg.sh
@@ -289,6 +305,9 @@ if grep -qE "Установка (полностью )?завершена" "$LOG_
     # скрипта: иначе при сбое на следующих шагах cron снова запустит установку
     # при каждой перезагрузке.
     rm -f "$CRON_FILE" "$WRAPPER_SCRIPT" "$STATE_ENV" "$RESUME_COUNT"
+
+    # Установщик мог оставить кэш ключа от прежнего awg0.conf — выравниваем.
+    sync_server_public_key || true
 
     # Открываем порт панели и фактические UDP-порты AWG из конфигов.
     ufw_open "$PORT_TO_OPEN" tcp

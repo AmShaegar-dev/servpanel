@@ -10489,10 +10489,13 @@ function patchClientEndpoint(confPath, epType, epDomain) {
 }
 
 // Подмена Endpoint в тексте конфига при выдаче (скачивание/ZIP/экспорт).
+// Заодно чиним PublicKey сервера: он мог остаться от прежнего awg0.conf
+// (например, после переноса каскада 2), и тогда handshake молча не идёт.
 function withCascadeEndpoint(text) {
     const cep = effectiveClientEndpoint();
     const src = String(text == null ? '' : text);
-    return cep ? src.replace(/^Endpoint\s*=.*$/m, 'Endpoint = ' + cep) : src;
+    const withEp = cep ? src.replace(/^Endpoint\s*=.*$/m, 'Endpoint = ' + cep) : src;
+    return patchClientServerKey(withEp);
 }
 
 // Домен для endpoint клиента: из настроек AmneziaWG или из «Домен и SSL».
@@ -10518,6 +10521,9 @@ app.post('/api/create', checkAuth, (req, res) => {
     }
     const args = ['add', name];
     if (expires && /^[0-9]+[hdw]$/.test(expires)) args.push(`--expires=${expires}`);
+    // manage_amneziawg.sh берёт PublicKey сервера из кэша server_public.key:
+    // если он устарел, новый клиент сразу получит нерабочий конфиг.
+    try { ensureServerPublicKey({ regen: false }); } catch (e) { /* ignore */ }
     execFile('sudo', ['bash', MANAGE, ...args, '--json'], { maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => {
         try {
             const response = JSON.parse(String(stdout || ''));
@@ -10528,7 +10534,8 @@ app.post('/api/create', checkAuth, (req, res) => {
             syncClient31Params(name);
             applyStoredClientMtu(name);
             auditLog(req, `Создан клиент ${name}`);
-            res.download(r.conf, `${serverFileBase()}_${name}.conf`);
+            res.attachment(`${serverFileBase()}_${name}.conf`).type('text/plain')
+                .send(withCascadeEndpoint(sh('sudo', ['cat', r.conf])));
         } catch (e) { res.status(500).json({ error: 'Ошибка обработки' }); }
     });
 });
@@ -10545,6 +10552,7 @@ app.post('/api/create-bulk', checkAuth, (req, res) => {
         return res.status(400).json({ error: 'Укажите корректный домен для endpoint' });
     }
     const generated = [];
+    try { ensureServerPublicKey({ regen: false }); } catch (e) { /* ignore */ }
     for (let i = 1; i <= n; i++) {
         const clientName = `${prefix}-${i}`;
         const args = ['add', clientName];
@@ -10557,7 +10565,7 @@ app.post('/api/create-bulk', checkAuth, (req, res) => {
                 patchClientEndpoint(r.conf, epType, epDomain);
                 syncClient31Params(clientName);
                 applyStoredClientMtu(clientName);
-                generated.push({ name: clientName, content: sh('sudo', ['cat', r.conf]) });
+                generated.push({ name: clientName, content: withCascadeEndpoint(sh('sudo', ['cat', r.conf])) });
             }
         } catch (e) { /* пропускаем неудачные */ }
     }
@@ -10642,6 +10650,7 @@ app.get('/api/clients/:name/key', checkAuth, async (req, res) => {
         try { ensureServerPublicKey(); } catch (e) { /* ignore */ }
         try { syncClient31Params(name); } catch (e) { /* ignore */ }
         try { if (fs.existsSync(confPath)) conf = sh('sudo', ['cat', confPath]); } catch (e) { conf = ''; }
+        conf = patchClientServerKey(conf);
         if (conf) {
             // Endpoint уже записан в конфиг при создании клиента (IP или домен).
             // Не переписываем его здесь, иначе выбор «Endpoint: IP» теряется.
@@ -10675,6 +10684,8 @@ app.get('/api/clients/:name/export', checkAuth, requireAdmin, async (req, res) =
     // Конфиг клиента всегда отдаём с endpoint входа каскада (RU), если он есть.
     const cep = effectiveClientEndpoint();
     if (cep) conf = conf.replace(/^Endpoint\s*=.*$/m, 'Endpoint = ' + cep);
+    // PublicKey сервера — из фактического awg0.conf (кэш мог устареть).
+    conf = patchClientServerKey(conf);
 
         let uri = '';
         // Сначала собираем ключ из актуального .conf: в нём Endpoint выбран
@@ -12215,6 +12226,12 @@ function actualServerPublicKey() {
     } catch (e) { return ''; }
 }
 
+function patchClientServerKey(confText) {
+    const want = actualServerPublicKey();
+    if (!want) return String(confText || '');
+    return String(confText || '').replace(/^PublicKey\s*=.*$/m, 'PublicKey = ' + want);
+}
+
 function ensureServerPublicKey(opts = {}) {
     const regen = opts.regen !== false;
     if (DEMO_MODE || TEST_MODE || process.platform === 'win32') return false;
@@ -12714,6 +12731,9 @@ app.post('/api/awg/config', checkAuth, (req, res) => {
                 }
             } catch (e) { cascade.proxyError = e.message || String(e); }
         }
+        // Правка серверного awg0.conf может менять PrivateKey: кэш публичного
+        // ключа и клиентские конфиги должны обновиться сразу.
+        try { if (String(file) === String(serverConfPath())) ensureServerPublicKey({ force: true }); } catch (e) { /* ignore */ }
         res.json({ success: true, cascade });
     } catch (e) { res.status(500).json({ error: 'Ошибка сохранения конфига' }); }
 });
@@ -13755,6 +13775,9 @@ app.post('/api/restore', checkAuth, (req, res) => {
             }
         }
         sh('sudo', ['tar', '-xzf', tempPath, '-C', '/'], { timeout: 180000 });
+        // В архиве мог быть другой awg0.conf: сверяем кэш ключа и клиентские
+        // конфиги сразу, не дожидаясь перезапуска панели.
+        try { ensureServerPublicKey({ force: true }); } catch (e) { /* ignore */ }
         auditLog(req, 'Восстановление из резервной копии');
         res.json({ success: true });
         setTimeout(() => {

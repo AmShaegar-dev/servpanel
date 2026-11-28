@@ -427,6 +427,23 @@ sync_git_if_clean() {
         log "     Обновление из панели доступно кнопкой сброса локальных изменений."
     fi
 }
+# server_public.key должен соответствовать PrivateKey из awg0.conf: иначе
+# генератор клиентов подпишет конфиги чужим ключом сервера (handshake молча не идёт).
+sync_server_public_key() {
+    local conf=/etc/amnezia/amneziawg/awg0.conf key pub
+    [ -f "$conf" ] || return 0
+    command -v awg >/dev/null 2>&1 || return 0
+    key="$(awk -F'=' '/^[[:space:]]*PrivateKey/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$conf")"
+    [ -n "$key" ] || return 0
+    pub="$(printf '%s' "$key" | awg pubkey 2>/dev/null | tr -d '[:space:]')"
+    [ -n "$pub" ] || return 0
+    mkdir -p /root/awg
+    printf '%s\n' "$pub" > /root/awg/server_public.key
+    chmod 600 /root/awg/server_public.key
+    log "server_public.key синхронизирован с awg0.conf."
+}
+sync_server_public_key || true
+
 sync_git_if_clean || true
 
 log "ГОТОВО. Версия: $NEW_VER"
