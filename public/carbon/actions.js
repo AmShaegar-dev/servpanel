@@ -900,6 +900,8 @@ async function carbonClientRename(name) {
   try { iso = await api('/api/clients/' + encodeURIComponent(name) + '/isolation'); } catch (e) { iso = {}; }
   let mtuInfo = {};
   try { mtuInfo = await api('/api/clients/' + encodeURIComponent(name) + '/mtu'); } catch (e) { mtuInfo = {}; }
+  let blockRu = {};
+  try { blockRu = await api('/api/clients/' + encodeURIComponent(name) + '/rublock'); } catch (e) { blockRu = {}; }
   let cascade = null;
   try { cascade = await api('/api/cascade/status'); } catch (e) { cascade = null; }
   const client = (carbon.clients || []).find(c => c && c.name === name) || {};
@@ -938,6 +940,7 @@ async function carbonClientRename(name) {
         { value: 'open-plus', label: 'Открытый+ — только выбранным' }
       ] },
       { name: 'peers', label: 'Кому разрешить (для «Открытый+»)', type: 'checkboxes', value: selectedPeers, options: peerOptions, showWhen: { field: 'isolation', value: 'open-plus' } },
+      { name: 'blockRu', label: 'Блокировать RU-адреса (российский трафик отбрасывать)', type: 'checkbox', value: !!(blockRu && blockRu.enabled) },
       ...(balanceMode ? [{ name: 'exitId', label: 'Выход каскада', type: 'select', value: exitValue, options: exitOptions }] : []),
       { name: 'reset', label: 'Сбросить использованный трафик', type: 'checkbox', value: false }
     ],
@@ -950,6 +953,9 @@ async function carbonClientRename(name) {
       const isoRes = await api('/api/clients/' + encodeURIComponent(name) + '/isolation', { method: 'POST', body: { mode, peers } });
       if (v.newName !== name) {
         await api('/api/clients/' + encodeURIComponent(name) + '/rename', { method: 'POST', body: { newName: v.newName } });
+      }
+      if (!!v.blockRu !== !!(blockRu && blockRu.enabled)) {
+        await api('/api/clients/' + encodeURIComponent(v.newName) + '/rublock', { method: 'POST', body: { enabled: !!v.blockRu } });
       }
       if (v.exitId && client.ip) {
         const current = await api('/api/cascade/status');
@@ -3066,6 +3072,7 @@ document.addEventListener('click', async event => {
     else if (action === 'keenetic-dns-reload') { keeneticState().dns = null; keeneticDnsLoad(keeneticState().selected); }
     else if (action === 'keenetic-dns-add-list') keeneticDnsListForm('');
     else if (action === 'keenetic-dns-edit-list') keeneticDnsListForm(btn.dataset.name);
+  else if (action === 'keenetic-dns-servers') keeneticDnsServersForm();
     else if (action === 'keenetic-dns-delete-list') await keeneticDnsDeleteList(btn.dataset.name, btn.dataset.description);
     else if (action === 'keenetic-dns-add-rule') keeneticDnsRuleForm('');
     else if (action === 'keenetic-dns-toggle-rule') await keeneticDnsToggleRule(btn.dataset.index, btn.dataset.enabled !== '1');

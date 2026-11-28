@@ -4916,6 +4916,8 @@ function cascadeBalanceScript(ifaces, extraRuNets, exits, assignments, manual) {
     )[0] || use[0];
     const clientIps = Object.keys(assignments || {});
     const clientIndexes = clientIps.map(ip => indexOf(assignments[ip]));
+    const ruBlockSet = new Set(clientRuBlockIps());
+    const clientRuBlock = clientIps.map(ip => (ruBlockSet.has(ip) ? '1' : '0'));
     const extra = (extraRuNets || []).join('\n');
     const bashArray = arr => arr.map(v => `"${String(v).replace(/"/g, '\\"')}"`).join(' ');
     return `#!/bin/bash
@@ -4929,6 +4931,7 @@ EXIT_TABLES=(${bashArray(use.map(e => String(cascadeExitTable(e.index))))})
 EXIT_ENDPOINTS=(${bashArray(use.map(e => e.endpoint || ''))})
 CLIENT_IPS=(${bashArray(clientIps)})
 CLIENT_EXITS=(${bashArray(clientIndexes.map(String))})
+CLIENT_RUBLOCK=(${bashArray(clientRuBlock)})
 DEFAULT_EXIT=${Math.max(0, use.indexOf(defaultExit))}
 RU_ZONE_URL="https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone"
 RU_ZONE_FALLBACK_URL="https://raw.githubusercontent.com/bivlked/amneziawg-installer/main/cascade/ru.zone"
@@ -5023,11 +5026,11 @@ iptables -t mangle -N AWG_POLICY 2>/dev/null || true
 iptables -t mangle -F AWG_POLICY
 iptables -t mangle -N AWG_BALANCE_RU 2>/dev/null || true
 iptables -t mangle -N AWG_BALANCE_EXITS 2>/dev/null || true
-if [ ! -f "$ACCOUNTING_MARK" ]; then
-    iptables -t mangle -F AWG_BALANCE_RU
-    iptables -t mangle -F AWG_BALANCE_EXITS
-    touch "$ACCOUNTING_MARK"
-fi
+# Эти цепочки целиком пересобираются из CLIENT_IPS, поэтому чистим их каждый
+# раз. Иначе старые RETURN-правила остаются и перекрывают новые DROP (блокировка
+# RU у клиента не срабатывала), а у удалённых клиентов висят мусорные правила.
+iptables -t mangle -F AWG_BALANCE_RU
+iptables -t mangle -F AWG_BALANCE_EXITS
 
 if [ "$CLIENTS_ONLY" = "0" ]; then
 for idx in "\${!EXIT_IFS[@]}"; do
@@ -5076,8 +5079,13 @@ for idx in "\${!CLIENT_IPS[@]}"; do
     IP="\${CLIENT_IPS[$idx]}"
     EXIT_IDX="\${CLIENT_EXITS[$idx]}"
     MARK="\${EXIT_MARKS[$EXIT_IDX]}"
-    iptables -w 5 -t mangle -C AWG_BALANCE_RU -s "$IP" -m set --match-set ru dst -j RETURN 2>/dev/null || \\
-        iptables -w 5 -t mangle -A AWG_BALANCE_RU -s "$IP" -m set --match-set ru dst -j RETURN
+    if [ "\${CLIENT_RUBLOCK[$idx]:-0}" = "1" ]; then
+        iptables -w 5 -t mangle -C AWG_BALANCE_RU -s "$IP" -m set --match-set ru dst -j DROP 2>/dev/null || \\
+            iptables -w 5 -t mangle -A AWG_BALANCE_RU -s "$IP" -m set --match-set ru dst -j DROP
+    else
+        iptables -w 5 -t mangle -C AWG_BALANCE_RU -s "$IP" -m set --match-set ru dst -j RETURN 2>/dev/null || \\
+            iptables -w 5 -t mangle -A AWG_BALANCE_RU -s "$IP" -m set --match-set ru dst -j RETURN
+    fi
     iptables -w 5 -t mangle -C AWG_BALANCE_EXITS -s "$IP" -m mark --mark "$MARK" -j RETURN 2>/dev/null || \\
         iptables -w 5 -t mangle -A AWG_BALANCE_EXITS -s "$IP" -m mark --mark "$MARK" -j RETURN
 done
@@ -7185,6 +7193,7 @@ function buildRoutingScript(ifaces, extraRuNets, endpoint) {
     if (!ep) throw new Error('Не удалось определить Endpoint туннеля awg1 (проверьте awg1.conf)');
     const extra = (extraRuNets || []).join('\n');
     const list = (ifaces || []).filter(Boolean).join(' ');
+    const ruBlock = clientRuBlockIps();
     return `#!/bin/bash
 # Каскад RU -> EU. Сгенерировано панелью (схема: bivlked/amneziawg-installer/CASCADE.md)
 set -euo pipefail
@@ -7286,6 +7295,9 @@ if [ -n "$WAN_GW" ]; then
 fi
 
 # Правила: RU-сети — напрямую, остальное — в туннель.
+# Сначала снимаем старые блокировки RU для отдельных клиентов, затем ставим
+# актуальные: DROP должен стоять выше RETURN для клиентской подсети.
+iptables -w 5 -t mangle -S PREROUTING 2>/dev/null | grep -F 'match-set ru dst -j DROP' | sed -n 's/^-A PREROUTING /iptables -w 5 -t mangle -D PREROUTING /p' | sh || true
 COUNT=0
 for IFACE in "\${CASC_IFACES[@]}"; do
     SUBNET=$(ip -o -f inet addr show "$IFACE" 2>/dev/null | awk '{print $4}' | head -n 1 || true)
@@ -7299,6 +7311,7 @@ for IFACE in "\${CASC_IFACES[@]}"; do
     iptables -w 5 -t nat -D POSTROUTING -s "$SUBNET" -o "$AWG1_IF" -j MASQUERADE 2>/dev/null || true
     iptables -w 5 -t nat -D POSTROUTING -s "$SUBNET" -o "$WAN_IF" -j MASQUERADE 2>/dev/null || true
     iptables -w 5 -t mangle -I PREROUTING 1 -i "$IFACE" -s "$SUBNET" -m set --match-set ru dst -j RETURN
+${ruBlock.map(ip => `    iptables -w 5 -t mangle -I PREROUTING 1 -i "$IFACE" -s ${ip} -m set --match-set ru dst -j DROP`).join('\n')}
     iptables -w 5 -t mangle -A PREROUTING -i "$IFACE" -s "$SUBNET" -j MARK --set-xmark "$FWMARK"
     iptables -w 5 -t nat -A POSTROUTING -s "$SUBNET" -o "$AWG1_IF" -j MASQUERADE
     iptables -w 5 -t nat -A POSTROUTING -s "$SUBNET" -o "$WAN_IF" -j MASQUERADE
@@ -10888,6 +10901,7 @@ app.get('/api/clients', checkAuth, (req, res) => {
         });
         const limits = readClientLimits();
         const isolation = readClientIsolation();
+        const ruBlockMap = readClientRuBlock();
         const withLimits = merged.map(c => {
             const l = limits[c.ip] || {};
             const quota = Number(l.quota) || 0;
@@ -10901,7 +10915,8 @@ app.get('/api/clients', checkAuth, (req, res) => {
                 quota_used_bytes: quota ? Math.max(0, totalClientBytes(c) - (Number(l.baseline) || 0)) : 0,
                 quota_blocked: !!l.blocked,
                 isolation_mode: isoMode,
-                isolation_peers: isoPeers
+                isolation_peers: isoPeers,
+                block_ru: ruBlockMap[c.ip] === true
             };
         });
         res.json(attachClientSpeeds(attachClientSplit(withLimits)));
@@ -11269,6 +11284,44 @@ const ISOLATION_CHAIN = 'SERVPANEL_ISOLATION';
 const ISOLATION_COMMENT = 'servpanel-isol';
 let isolationSyncing = false;
 let isolationLastError = '';
+
+// Блокировка российских адресов для отдельных клиентов: в файле IP -> true.
+// Такой клиент не получает RU-трафик ни напрямую с входа, ни через выход —
+// пакеты к адресам из ipset `ru` просто отбрасываются в mangle PREROUTING.
+const CLIENT_RUBLOCK_FILE = path.join(DATA_DIR, '.client_rublock.json');
+
+function readClientRuBlock() {
+    try {
+        const j = JSON.parse(fs.readFileSync(CLIENT_RUBLOCK_FILE, 'utf8').replace(/^\uFEFF/, ''));
+        return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+    } catch (e) { return {}; }
+}
+
+function writeClientRuBlock(map) {
+    try { writeJson(CLIENT_RUBLOCK_FILE, map || {}, 0o600); } catch (e) { /* ignore */ }
+}
+
+function clientRuBlockIps() {
+    return Object.entries(readClientRuBlock())
+        .filter(([ip, v]) => v === true && IPV4_RE.test(String(ip)))
+        .map(([ip]) => ip);
+}
+
+// Пересобрать правила маршрутизации после смены блокировки RU.
+async function reapplyRoutingForRuBlock() {
+    try {
+        if (cascadeBalanceEnabled()) {
+            await cascadeBalanceReapply({ keepExisting: true });
+            return true;
+        }
+        const plan = await cascadeEndpointPlanAsync();
+        if (!plan) return false;
+        const script = buildRoutingScript(cascadeScriptIfaces(), cascadeScriptExtraNets(), plan);
+        writeRootFile(ROUTING_SCRIPT, script, '0755');
+        const run = await runScriptAsync('sudo', [ROUTING_SCRIPT], { timeout: 180000 });
+        return run.ok;
+    } catch (e) { return false; }
+}
 
 function readClientIsolation() {
     try {
@@ -11838,6 +11891,26 @@ app.post('/api/clients/:name/isolation', checkAuth, requireAdmin, (req, res) => 
     const label = mode === 'isolated' ? 'включена' : mode === 'open' ? 'открыт для всех' : mode === 'open-plus' ? 'открыт для выбранных' : 'по умолчанию';
     auditLog(req, `Клиент ${c.name}: изоляция ${label}`);
     res.json({ success: true, name: c.name, ip: c.ip, mode, peers, isolated: mode === 'isolated', warning: isolationLastError || '' });
+});
+
+// Блокировка RU-адресов для конкретного клиента.
+app.get('/api/clients/:name/rublock', checkAuth, (req, res) => {
+    const c = findClientByName(String(req.params.name || ''));
+    if (!c || !c.ip) return res.status(404).json({ error: 'Клиент не найден' });
+    res.json({ name: c.name, ip: c.ip, enabled: readClientRuBlock()[c.ip] === true });
+});
+
+app.post('/api/clients/:name/rublock', checkAuth, requireAdmin, async (req, res) => {
+    const c = findClientByName(String(req.params.name || ''));
+    if (!c || !c.ip) return res.status(404).json({ error: 'Клиент не найден' });
+    const enabled = !!(req.body && (req.body.enabled === true || req.body.enabled === 'true' || req.body.enabled === 1));
+    const map = readClientRuBlock();
+    if (enabled) map[c.ip] = true;
+    else delete map[c.ip];
+    writeClientRuBlock(map);
+    auditLog(req, `Клиент ${c.name}: блокировка RU ${enabled ? 'включена' : 'выключена'}`);
+    const applied = await reapplyRoutingForRuBlock();
+    res.json({ success: true, name: c.name, ip: c.ip, enabled, applied });
 });
 
 app.post('/api/limit', checkAuth, (req, res) => {

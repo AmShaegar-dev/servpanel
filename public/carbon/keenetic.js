@@ -432,7 +432,9 @@ function keeneticDetailHtml() {
     } else {
       const groups = dns.groups || [];
       const routes = dns.routes || [];
-      body = `<div class="keenetic-dns-toolbar"><span class="keenetic-dns-tool-label">Списки</span><button class="btn btn-sm" data-carbon-action="keenetic-dns-export" data-scope="lists">${icon('download')}Экспорт списков</button><button class="btn btn-sm" data-carbon-action="keenetic-dns-import" data-scope="lists">${icon('upload')}Импорт списков</button><span class="keenetic-dns-tool-label">Правила</span><button class="btn btn-sm" data-carbon-action="keenetic-dns-export" data-scope="rules">${icon('download')}Экспорт правил</button><button class="btn btn-sm" data-carbon-action="keenetic-dns-import" data-scope="rules">${icon('upload')}Импорт правил</button></div><section class="card table-card" style="margin-bottom:14px"><div class="card-top"><div><div class="card-title">Списки доменных имён</div><div class="card-sub">Домены, IP и подсети для правил маршрутизации</div></div><div class="page-actions">${tag(String(groups.length), 'muted')}<button class="btn btn-sm" data-carbon-action="keenetic-dns-add-list">${icon('plus')}Добавить список</button></div></div>
+      const servers = Array.isArray(dns.servers) ? dns.servers : [];
+      const serversCard = `<section class="card table-card" style="margin-bottom:14px"><div class="card-top"><div><div class="card-title">DNS-серверы роутера</div><div class="card-sub">Через эти серверы роутер разрешает имена для домашней сети</div></div><div class="page-actions">${tag(servers.length ? String(servers.length) : 'нет', 'muted')}<button class="btn btn-sm" data-carbon-action="keenetic-dns-servers">${icon('edit')}Изменить</button></div></div><div class="list-row"><b>Серверы</b><span class="mono">${servers.length ? escHtml(servers.join(', ')) : 'не заданы (используются от провайдера)'}</span></div></section>`;
+      body = serversCard + `<div class="keenetic-dns-toolbar"><span class="keenetic-dns-tool-label">Списки</span><button class="btn btn-sm" data-carbon-action="keenetic-dns-export" data-scope="lists">${icon('download')}Экспорт списков</button><button class="btn btn-sm" data-carbon-action="keenetic-dns-import" data-scope="lists">${icon('upload')}Импорт списков</button><span class="keenetic-dns-tool-label">Правила</span><button class="btn btn-sm" data-carbon-action="keenetic-dns-export" data-scope="rules">${icon('download')}Экспорт правил</button><button class="btn btn-sm" data-carbon-action="keenetic-dns-import" data-scope="rules">${icon('upload')}Импорт правил</button></div><section class="card table-card" style="margin-bottom:14px"><div class="card-top"><div><div class="card-title">Списки доменных имён</div><div class="card-sub">Домены, IP и подсети для правил маршрутизации</div></div><div class="page-actions">${tag(String(groups.length), 'muted')}<button class="btn btn-sm" data-carbon-action="keenetic-dns-add-list">${icon('plus')}Добавить список</button></div></div>
         <div class="table-scroll"><table class="table keenetic-table keenetic-dns-table"><thead><tr><th>Список</th><th>Домены</th><th>IPv4</th><th>IPv6</th><th></th></tr></thead><tbody>${groups.map(g => `<tr>
           <td class="name">${escHtml(g.description)}<div class="keenetic-sub">${escHtml(g.name)}</div></td>
           <td class="mono">${g.domains}</td><td class="mono">${g.ip4}</td><td class="mono">${g.ip6}</td>
@@ -677,7 +679,7 @@ function keeneticAdd() {
     fields: [
       { name: 'name', label: 'Имя', placeholder: 'Name' },
       { name: 'host', label: 'Адрес / IP / домен', placeholder: '192.168.1.1 или name.crazedns.ru' },
-      { name: 'port', label: 'SSH-порт', type: 'number', value: 22, min: 1, max: 65535 },
+      { name: 'port', label: 'SSH-порт', type: 'number', value: 443, min: 1, max: 65535 },
       { name: 'user', label: 'Пользователь', value: 'admin' },
       { name: 'password', label: 'Пароль', type: 'password', placeholder: 'Пароль администратора' },
       { name: 'transport', label: 'Транспорт', type: 'select', value: 'auto', options: keeneticTransportOptions() },
@@ -688,7 +690,7 @@ function keeneticAdd() {
     submitText: 'Добавить и проверить',
     onSubmit: async v => {
       const body = {
-        name: v.name, host: v.host, port: Number(v.port) || 22, user: v.user || 'admin',
+        name: v.name, host: v.host, port: Number(v.port) || 443, user: v.user || 'admin',
         password: v.password, transport: v.transport, profile: v.profile,
         rciScheme: v.rciScheme, rciPort: Number(v.rciPort) || 0
       };
@@ -722,7 +724,7 @@ function keeneticEdit(id) {
     submitText: 'Сохранить',
     onSubmit: async v => {
       const body = {
-        name: v.name, host: v.host, port: Number(v.port) || 22, user: v.user || 'admin',
+        name: v.name, host: v.host, port: Number(v.port) || 443, user: v.user || 'admin',
         transport: v.transport, profile: v.profile, rciScheme: v.rciScheme, rciPort: Number(v.rciPort) || 0
       };
       if (v.password) body.password = v.password;
@@ -864,6 +866,32 @@ function keeneticDnsListForm(name) {
       });
       keeneticDnsApply(res);
       showToast('Список сохранён');
+    }
+  });
+}
+
+function keeneticDnsServersForm() {
+  const d = keeneticState();
+  if (!d.selected) return;
+  const dns = d.dns && d.dns.routerId === d.selected ? d.dns : null;
+  const current = dns && Array.isArray(dns.servers) ? dns.servers.join(', ') : '';
+  showCarbonForm({
+    title: 'DNS-серверы роутера',
+    sub: 'Адреса через запятую или пробел. Применяются на роутере для домашней сети.',
+    fields: [
+      { name: 'servers', label: 'DNS-серверы', value: current, placeholder: '1.1.1.1, 1.0.0.1' }
+    ],
+    submitText: 'Сохранить',
+    onSubmit: async v => {
+      const servers = String(v.servers || '').split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+      if (!servers.length) throw new Error('Укажите хотя бы один DNS-сервер');
+      await api('/api/keenetic/routers/' + encodeURIComponent(d.selected) + '/dns/servers', {
+        method: 'POST',
+        body: { servers }
+      });
+      keeneticState().dns = null;
+      keeneticDnsLoad(d.selected);
+      showToast('DNS-серверы сохранены');
     }
   });
 }
