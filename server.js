@@ -10639,6 +10639,7 @@ app.get('/api/clients/:name/key', checkAuth, async (req, res) => {
         let uri = '';
         let conf = '';
         const confPath = path.join(AWG_DIR, name + '.conf');
+        try { ensureServerPublicKey(); } catch (e) { /* ignore */ }
         try { syncClient31Params(name); } catch (e) { /* ignore */ }
         try { if (fs.existsSync(confPath)) conf = sh('sudo', ['cat', confPath]); } catch (e) { conf = ''; }
         if (conf) {
@@ -10908,6 +10909,7 @@ app.post('/api/download-bulk', checkAuth, (req, res) => {
     }
     const base = serverFileBase();
     const entries = [];
+    try { ensureServerPublicKey(); } catch (e) { /* ignore */ }
     for (const raw of names) {
         const name = String(raw || '');
         if (!NAME_RE.test(name)) continue;
@@ -12194,6 +12196,45 @@ function syncServerHpk(confText) {
     try { fs.unlinkSync(hpkPath); } catch (e) { /* ключа нет — и не надо */ }
 }
 
+// server_public.key — кэш публичного ключа сервера, которым генератор клиентов
+// подписывает Peer.PublicKey. После переноса каскада 2 awg0 на EU получает ключ
+// RU, а файл остаётся от прежней установки: новые клиенты уходят с чужим ключом
+// сервера, handshake молча не поднимается (клиент шлёт, сервер дропает).
+// Поэтому всегда сверяем кэш с фактическим PrivateKey из awg0.conf.
+const SERVER_PUB_CACHE = path.join(AWG_DIR, 'server_public.key');
+
+function actualServerPublicKey() {
+    const confPath = serverConfPath();
+    if (!confPath) return '';
+    let text = '';
+    try { text = fs.readFileSync(confPath, 'utf8'); } catch (e) { return ''; }
+    const m = text.match(/^\s*PrivateKey\s*=\s*(.+)$/m);
+    if (!m) return '';
+    try {
+        return String(sh('awg', ['pubkey'], { input: m[1].trim() + '\n', timeout: 15000 })).trim();
+    } catch (e) { return ''; }
+}
+
+function ensureServerPublicKey(opts = {}) {
+    const regen = opts.regen !== false;
+    if (DEMO_MODE || TEST_MODE || process.platform === 'win32') return false;
+    const want = actualServerPublicKey();
+    if (!want) return false;
+    let have = '';
+    try { have = String(fs.readFileSync(SERVER_PUB_CACHE, 'utf8')).trim(); } catch (e) { have = ''; }
+    if (have === want) return false;
+    try { writeRootFile(SERVER_PUB_CACHE, want + '\n', '0600'); }
+    catch (e) { return false; }
+    if (regen) {
+        try { regenClientsSafe(); } catch (e) { /* перегенерируем при следующем запросе */ }
+    }
+    try {
+        auditLog({ headers: {}, session: { user: 'system' } }, 'server_public.key синхронизирован с awg0.conf' +
+            (regen ? ', клиенты перегенерированы' : ''));
+    } catch (e) { /* ignore */ }
+    return true;
+}
+
 function applyObfParams(req, res, paramsIn, options = {}) {
     const opts = typeof options === 'boolean' ? { regenClients: options } : options;
     const regenClients = !!opts.regenClients;
@@ -12220,6 +12261,10 @@ function applyObfParams(req, res, paramsIn, options = {}) {
         const updated = applyObfToConf(original, params, { removeMissing });
         writeRootFile(confPath, updated, '0600');
         syncServerHpk(updated);
+        // regen ниже печатает клиентам Peer.PublicKey из server_public.key.
+        // Если файл остался от прежнего awg0 (бывает после переноса каскада 2),
+        // клиенты получат чужой ключ и handshake не поднимется.
+        try { ensureServerPublicKey({ force: true, regen: false }); } catch (e) { /* ignore */ }
 
         const iface = path.basename(confPath, '.conf');
         const restart = reloadAwgInterface(iface);
@@ -19184,6 +19229,15 @@ if (require.main === module) {
         listenLogged(http.createServer(app), PANEL_PORT, PANEL_HOST, 'Servpanel (FileManager 4.0)', 'http');
     } else {
         console.log('PANEL_HTTP=0 (или включён TLS): обычный HTTP-listener не запускается.');
+    }
+
+    // После переноса каскада 2 awg0 мог получить ключ другой стороны, а
+    // server_public.key остаться от прежней установки — тогда все новые клиенты
+    // молча не поднимают handshake. Сверяем в фоне после старта панели.
+    if (!TEST_MODE && !DEMO_MODE) {
+        setTimeout(() => {
+            try { ensureServerPublicKey({ force: true }); } catch (e) { /* ignore */ }
+        }, 8000);
     }
 
     // Старый воркер 3.2.x ждёт панель на 3000, даже если .panel_port уже 2999.
