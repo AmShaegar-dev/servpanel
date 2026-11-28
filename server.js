@@ -6765,6 +6765,11 @@ function prepareCascadeConf(text, ownIface) {
     const block = lines.slice(idx + 1, end < 0 ? lines.length : end);
     const has = (k) => block.some(l => new RegExp('^\\s*' + k + '\\s*=', 'i').test(l));
     const add = ['Table = off'];
+    // Политика каскада живёт в таблице 100; awg-quick её не знает. Без PostUp
+    // любой рестарт awg1 (правка конфига, обновление) оставляет клиентов без
+    // выхода до следующего запуска awg-routing.
+    if (!has('PostUp')) add.push('PostUp = ip route replace default dev %i table 100; ip rule add fwmark 0x1 table 100 priority 10000 2>/dev/null || true');
+    if (!has('PostDown')) add.push('PostDown = ip route del default dev %i table 100 2>/dev/null || true');
     for (const k of ['Jc', 'Jmin', 'Jmax', 'S1', 'S2', 'S3', 'S4', 'H1', 'H2', 'H3', 'H4', 'I1', 'I2', 'I3', 'I4', 'I5']) {
         if (!has(k) && iface[k]) add.push(k + ' = ' + iface[k]);
     }
@@ -6851,7 +6856,7 @@ function clientFromAwg0(name) {
     return null;
 }
 
-function createPeerClient(name) {
+function _createPeerClientRaw(name) {
     const safe = String(name || "cascade-peer").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40) || "cascade-peer";
     const out = { name: safe, conf: "", file: "", error: "" };
     try {
@@ -6887,6 +6892,62 @@ function createPeerClient(name) {
         out.conf = conf;
         out.file = "awg0.conf";
     }
+    return out;
+}
+
+// ru_host в каскаде — транспортный пир, а не клиент. Если его адрес попадает
+// в клиентский пул входа (обычно .2), трафик клиента с тем же IP сервер
+// отбрасывает как martian: handshake есть, данных нет. Уводим адрес туннеля
+// на старший свободный адрес подсети (.254 и ниже).
+function replacePeerAllowedIp(confText, oldIp, newIps) {
+    const oldLine = 'AllowedIPs = ' + oldIp + '/32';
+    let done = false;
+    return String(confText).split('\n').map(line => {
+        if (!done && line.trim() === oldLine) { done = true; return 'AllowedIPs = ' + newIps; }
+        return line;
+    }).join('\n');
+}
+
+function relocateCascadePeer(peer) {
+    try {
+        const confText = String((peer && peer.conf) || '');
+        const m = confText.match(/^\s*Address\s*=\s*([0-9.]+)\/(\d{1,2})\s*$/m);
+        if (!m) return peer;
+        const oldIp = m[1];
+        if (/^10\.9\.9\./.test(oldIp)) return peer;
+        const confPath = path.join(AWG_CONF_DIR, 'awg0.conf');
+        const serverConf = readTextSafe(confPath);
+        const s = serverConf.match(/^\s*Address\s*=\s*([0-9.]+)\/(\d{1,2})/m);
+        if (!s || Number(s[2]) !== 24) return peer;
+        const base = s[1].split('.').slice(0, 3).join('.');
+        const taken = new Set([...serverConf.matchAll(/^\s*AllowedIPs\s*=\s*([0-9.]+)\//gm)].map(x => x[1]));
+        let newIp = '';
+        for (let i = 254; i >= 200; i--) {
+            const cand = base + '.' + i;
+            if (!taken.has(cand)) { newIp = cand; break; }
+        }
+        if (!newIp || newIp === oldIp) return peer;
+        const updated = replacePeerAllowedIp(serverConf, oldIp, newIp + '/32');
+        if (updated === serverConf) return peer;
+        writeRootFile(confPath, updated, '0600');
+        try {
+            sh('sudo', ['bash', '-c',
+                'awg-quick strip awg0 > /tmp/awg0.stripped && awg syncconf awg0 /tmp/awg0.stripped; rm -f /tmp/awg0.stripped']);
+        } catch (e) { /* применится при следующем рестарте интерфейса */ }
+        const newConf = confText.replace(/^\s*Address\s*=.*$/m, 'Address = ' + newIp + '/32');
+        const clientPath = path.join(AWG_DIR, peer.name + '.conf');
+        writeRootFile(clientPath, newConf, '0600');
+        try { fs.unlinkSync(path.join(AWG_DIR, peer.name + '.vpnuri')); } catch (e) { /* ignore */ }
+        try { fs.unlinkSync(path.join(AWG_DIR, peer.name + '.vpnuri.png')); } catch (e) { /* ignore */ }
+        peer.conf = newConf;
+        peer.file = clientPath;
+    } catch (e) { /* не ломаем создание пира */ }
+    return peer;
+}
+
+function createPeerClient(name) {
+    const out = _createPeerClientRaw(name);
+    if (out && out.conf && /^ru_host$/i.test(out.name)) return relocateCascadePeer(out);
     return out;
 }
 
