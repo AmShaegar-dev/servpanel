@@ -354,6 +354,26 @@ function shTry(cmd, args = [], opts = {}) {
     try { return sh(cmd, args, opts); }
     catch (e) { return String(e.stdout || ''); }
 }
+// Асинхронный запуск тяжёлых скриптов (awg-routing: десятки iptables-вызовов,
+// десятки секунд). Синхронный execFileSync блокировал event loop — панель
+// «висла»: HTTP-запросы не обслуживались, пока скрипт не закончит.
+function runScriptAsync(cmd, args = [], opts = {}) {
+    return new Promise(resolve => {
+        execFile(cmd, args, {
+            encoding: 'utf8',
+            timeout: 180000,
+            maxBuffer: 64 * 1024 * 1024,
+            ...opts
+        }, (error, stdout, stderr) => {
+            resolve({
+                ok: !error,
+                code: error ? (typeof error.code === 'number' ? error.code : 1) : 0,
+                out: String(stdout || '') + String(stderr || ''),
+                error: error ? String(error.message || '') : ''
+            });
+        });
+    });
+}
 // Панель обычно работает от root через pm2. Если sudo не установлен или
 // настроен с паролем, вызовы через sudo ломают даже простые операции.
 const IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
@@ -4205,7 +4225,12 @@ async function iperfRunTest(opts) {
             // каскада уже знает, как вести трафик через awg1/awg2.
             const mark = cascadeExitMark(exit ? exit.index : 0);
             const exitIface = exit ? exit.iface : 'awg1';
+            // Адрес выхода мог совпасть с локальным адресом входа (например,
+            // оба .1): тогда «туннельный» замер стучится в сам себя (refused).
+            const localIpText = String(shTry('ip', ['-4', '-o', 'addr', 'show']) || '');
+            const isLocalIp = ip => new RegExp('inet ' + String(ip).replace(/\./g, '\\.') + '/').test(localIpText);
             for (const t of (prep && Array.isArray(prep.tunnels) ? prep.tunnels : [])) {
+                if (!t || !t.ip || !t.port || isLocalIp(t.ip)) continue;
                 // Обратный путь должен идти в тот же туннель, иначе rp_filter
                 // выбросит ответ. Добавляем маршрут в основную таблицу.
                 let routeAdded = false;
@@ -5358,21 +5383,23 @@ let cascadeBalanceSig = '';
 async function cascadeBalanceTick() {
     if (cascadeBalanceBusy || TEST_MODE || DEMO_MODE) return;
     if (!cascadeBalanceEnabled() || cascadeRole() !== 'ru' || !existingCascadeConf()) return;
+    let sig = '';
     try {
         const state = cascadeBalanceRead();
         const exits = cascadeExitSnapshot(true);
         const plan = cascadeBalanceAssignments(exits, cascadeClientIps(), state.assignments, state.manual, cascadeBalancePlanOpts(state));
         const healthy = exits.filter(e => e.healthy).map(e => e.id).join(',');
         const policy = String(shTry('iptables', ['-t', 'mangle', '-S', 'AWG_POLICY']) || '');
-        const sig = healthy + '|' + JSON.stringify(plan.assignments) +
+        sig = healthy + '|' + JSON.stringify(plan.assignments) +
             '|' + (state.method || 'clients') + '|' + JSON.stringify(state.capacities || {}) +
             (policy.includes('-A AWG_POLICY') ? '' : '|no-policy');
         if (sig === cascadeBalanceSig) return;
         cascadeBalanceBusy = true;
-        await cascadeBalanceReapply();
-        cascadeBalanceSig = sig;
+        const res = await cascadeBalanceReapply();
+        cascadeBalanceSig = (res && res.sig) || sig;
     } catch (e) {
-        // Оставляем прежние правила: лучше работать, чем оборвать клиентов.
+        // Не повторяем каждые 15 секунд: скрипт тяжёлый, а панель должна жить.
+        if (sig) cascadeBalanceSig = sig;
     } finally {
         cascadeBalanceBusy = false;
     }
@@ -5582,6 +5609,26 @@ function cascadeDetails() {
     return out;
 }
 
+// Адрес туннеля каскада не должен совпадать с адресом клиента: пакеты с
+// локальным адресом источника ядро отбрасывает как martian, и получается
+// «рукопожатие есть, трафика нет». Возвращает {tunnel, client} или null.
+function cascadeTunnelClientConflict() {
+    try {
+        const conf = existingCascadeConf();
+        const srv = serverConfPath();
+        if (!conf || !srv) return null;
+        const tunnel = (readTextSafe(conf).match(/^\s*Address\s*=\s*([0-9.]+)\//m) || [])[1];
+        if (!tunnel) return null;
+        for (const block of readTextSafe(srv).split('[Peer]')) {
+            const ip = (block.match(/^\s*AllowedIPs\s*=\s*([0-9.]+)\/32/m) || [])[1];
+            if (ip !== tunnel) continue;
+            const name = (block.match(/#_Name\s*=\s*(\S+)/) || [])[1] || ip;
+            return { tunnel, client: name };
+        }
+    } catch (e) { /* ignore */ }
+    return null;
+}
+
 app.get('/api/cascade/status', checkAuth, (req, res) => {
     try {
         const d = cascadeDetails();
@@ -5613,6 +5660,11 @@ app.get('/api/cascade/status', checkAuth, (req, res) => {
             else if (d.handshakeAgo === null) { text = 'Туннель поднят, ожидание пира EU'; color = '#ffa500'; }
             else if (d.handshakeAgo < 150) { text = `Каскад работает (обмен ${d.handshakeAgo} сек. назад)`; color = '#4caf50'; }
             else { text = `Туннель awg1 поднят, рукопожатие ${d.handshakeAgo} сек. назад`; color = '#ffa500'; }
+        }
+        const conflict = cascadeTunnelClientConflict();
+        if (conflict && color === '#4caf50') {
+            text = `Каскад работает, но адрес туннеля ${conflict.tunnel} совпадает с клиентом ${conflict.client} — его трафик не пройдёт. Переустановите каскад 1.`;
+            color = '#ffa500';
         }
         const payload = { ...d, active: d.configured && d.tunnelActive, text, color };
         if (!isAdminSession(req)) {
@@ -6917,13 +6969,14 @@ function relocateCascadePeer(peer) {
         if (/^10\.9\.9\./.test(oldIp)) return peer;
         const confPath = path.join(AWG_CONF_DIR, 'awg0.conf');
         const serverConf = readTextSafe(confPath);
-        const s = serverConf.match(/^\s*Address\s*=\s*([0-9.]+)\/(\d{1,2})/m);
-        if (!s || Number(s[2]) !== 24) return peer;
-        const base = s[1].split('.').slice(0, 3).join('.');
         const taken = new Set([...serverConf.matchAll(/^\s*AllowedIPs\s*=\s*([0-9.]+)\//gm)].map(x => x[1]));
+        const own = (serverConf.match(/^\s*Address\s*=\s*([0-9.]+)/m) || [])[1];
+        if (own) taken.add(own);
+        // 10.9.9.0/24 — служебная подсеть каскада: не пересекается с пулом
+        // клиентов (10.8.x/172.16.x), поэтому совпадение с IP клиента исключено.
         let newIp = '';
-        for (let i = 254; i >= 200; i--) {
-            const cand = base + '.' + i;
+        for (let i = 4; i <= 250; i++) {
+            const cand = '10.9.9.' + i;
             if (!taken.has(cand)) { newIp = cand; break; }
         }
         if (!newIp || newIp === oldIp) return peer;
@@ -6947,8 +7000,30 @@ function relocateCascadePeer(peer) {
 
 function createPeerClient(name) {
     const out = _createPeerClientRaw(name);
-    if (out && out.conf && /^ru_host$/i.test(out.name)) return relocateCascadePeer(out);
+    if (out && out.conf && /^ru_host$/i.test(out.name)) {
+        const moved = relocateCascadePeer(out);
+        try { ensureLocalExitTunnelAddress(); } catch (e) { /* ignore */ }
+        return moved;
+    }
     return out;
+}
+
+// Адрес выхода внутри туннеля должен отличаться от адреса входа. Если awg0
+// выхода унаследовал клиентскую подсеть (172.16.17.1) и на входе есть такой
+// же адрес, пакеты входа «в выход» попадают в сам вход: iperf по туннелю даёт
+// connection refused, а замеры ёмкости не работают. Переводим выход на
+// служебный 10.9.9.1/24 — но только если awg0 это чистый туннельный сервер
+// (один пир ru_host), чтобы не задеть клиентский интерфейс каскада 2.
+function ensureLocalExitTunnelAddress() {
+    const confPath = path.join(AWG_CONF_DIR, 'awg0.conf');
+    const conf = readTextSafe(confPath);
+    if (!conf) return;
+    const peers = (conf.match(/^\[Peer\]/gm) || []).length;
+    if (peers !== 1 || !/#_Name = ru_host\b/.test(conf)) return;
+    const addr = (conf.match(/^\s*Address\s*=\s*([0-9.]+)\//m) || [])[1];
+    if (addr && /^10\.9\.9\./.test(addr)) return;
+    writeRootFile(confPath, conf.replace(/^\s*Address\s*=.*$/m, 'Address = 10.9.9.1/24'), '0600');
+    try { sh('sudo', ['systemctl', 'restart', 'awg-quick@awg0']); } catch (e) { /* ignore */ }
 }
 
 
@@ -6973,7 +7048,9 @@ async function installRouting(ifaces, extraRuNets) {
         // 1. Сначала маршруты: скрипт добавляет маршрут до второй стороны через
         //    WAN. Без него awg-quick не довезёт рукопожатие (внутренний адрес
         //    уходит в туннель) и падает.
-        const out = sh("sudo", [ROUTING_SCRIPT], { timeout: 180000 });
+        const run = await runScriptAsync("sudo", [ROUTING_SCRIPT], { timeout: 180000 });
+        if (!run.ok) throw new Error(run.out || run.error || "awg-routing не запустился");
+        const out = run.out;
         // 2. Теперь поднимаем туннель и включаем таймер.
         sh("sudo", ["systemctl", "enable", "--now", "awg-quick@awg1"]);
         try { sh("sleep", ["2"]); } catch (e) { /* ignore */ }
@@ -7144,10 +7221,18 @@ async function cascadeBalanceReapply(clientsOnly = false) {
     writeRootFile(ROUTING_SCRIPT, script, '0755');
     // Для смены выхода клиента не скачиваем RU-список заново: это делает
     // полный запуск и таймер. Иначе кнопка «Применить» висит минутами.
-    const out = sh('sudo', [ROUTING_SCRIPT, clientsOnly ? '--clients-only' : '--no-list'], { timeout: 60000 });
+    const out = await runScriptAsync('sudo', [ROUTING_SCRIPT, clientsOnly ? '--clients-only' : '--no-list'], { timeout: 180000 });
+    if (!out.ok) {
+        try { writeRootFile('/root/awg/balance-error.log', out.out || out.error, '0600'); } catch (e) { /* ignore */ }
+        throw new Error('awg-routing: ' + (out.error || out.out).slice(-400));
+    }
+    const policy = String(shTry('iptables', ['-t', 'mangle', '-S', 'AWG_POLICY']) || '');
+    const sig = exits.filter(e => e.healthy).map(e => e.id).join(',') + '|' + JSON.stringify(plan.assignments) +
+        '|' + (state.method || 'clients') + '|' + JSON.stringify(state.capacities || {}) +
+        (policy.includes('-A AWG_POLICY') ? '' : '|no-policy');
     const proxy = syncProxyCascadeExit(false);
     cascadeExitCache = { at: 0, exits: [] };
-    return { out, assignments: plan.assignments, proxy };
+    return { out: out.out, assignments: plan.assignments, proxy, sig };
 }
 
 function cascadeBalanceCleanup() {
@@ -7202,15 +7287,9 @@ async function cascadeBalanceApply() {
     writeRootFile('/etc/systemd/system/awg-routing.service', ROUTING_SERVICE, '0644');
     writeRootFile('/etc/systemd/system/awg-routing.timer', ROUTING_TIMER, '0644');
     sh('sudo', ['systemctl', 'daemon-reload']);
-    try {
-        sh('sudo', [ROUTING_SCRIPT], { timeout: 180000 });
-    } catch (e) {
-        let detail = [e.stdout, e.stderr, e.message].map(x => String(x || '').trim()).filter(Boolean).join('\n');
-        try {
-            sh('sudo', ['bash', '-x', ROUTING_SCRIPT], { timeout: 90000 });
-        } catch (e2) {
-            detail += '\n' + [e2.stdout, e2.stderr, e2.message].map(x => String(x || '').trim()).filter(Boolean).join('\n');
-        }
+    const run = await runScriptAsync('sudo', [ROUTING_SCRIPT], { timeout: 180000 });
+    if (!run.ok) {
+        let detail = String(run.out || run.error || '').trim();
         try { writeRootFile('/root/awg/balance-error.log', detail, '0600'); } catch (err) { /* ignore */ }
         // Не оставляем каскад без маршрутов: возвращаем обычный режим.
         try {
