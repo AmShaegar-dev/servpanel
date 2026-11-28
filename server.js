@@ -13016,6 +13016,7 @@ function cascade2IpInRu(ip) {
 function cascade2ClientEndpoint() {
     const st = cascade2Read();
     if (st.clientEndpoint) return st.clientEndpoint;
+    if (st.ruIp && st.ruPort) return st.ruIp + ':' + st.ruPort;
     const det = cascade2Detect();
     if (det.role === 'eu' && det.ruIp) return det.ruIp + ':' + (st.ruPort || det.ruPort || 3977);
     // На RU клиенты входят в релей по адресу самого RU, а не EU.
