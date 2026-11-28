@@ -3511,6 +3511,7 @@ function cascadeBalanceRead() {
         capacityCheckedAt: Number(j && j.capacityCheckedAt) || 0,
         moves: j && j.moves && typeof j.moves === 'object' ? j.moves : {},
         lastRebalance: j && j.lastRebalance ? String(j.lastRebalance) : '',
+        lastDailyRebalance: j && j.lastDailyRebalance ? String(j.lastDailyRebalance) : '',
         updatedAt: (j && j.updatedAt) || 0
     };
 }
@@ -3529,6 +3530,7 @@ function cascadeBalanceWrite(value) {
         capacityCheckedAt: value && value.capacityCheckedAt !== undefined ? Number(value.capacityCheckedAt) || 0 : (prev.capacityCheckedAt || 0),
         moves: value && value.moves && typeof value.moves === 'object' ? value.moves : (prev.moves || {}),
         lastRebalance: value && value.lastRebalance !== undefined ? String(value.lastRebalance || '') : (prev.lastRebalance || ''),
+        lastDailyRebalance: value && value.lastDailyRebalance !== undefined ? String(value.lastDailyRebalance || '') : (prev.lastDailyRebalance || ''),
         updatedAt: Date.now()
     };
     writeJson(CASCADE_BALANCE_FILE, data, 0o600);
@@ -3622,6 +3624,32 @@ function cascadeClientIps() {
     } catch (e) { return []; }
 }
 
+// Средняя нагрузка клиента по истории трафика (байт/с, сумма rx+tx), ключ — IP.
+// Нужна суточной перетасовке: клиенты раскладываются по выходам с учётом
+// своей средней нагрузки и ёмкости канала, а не «по головам».
+function clientAvgLoads(windowSec) {
+    const cutoff = Date.now() - Math.max(300, Number(windowSec) || 86400) * 1000;
+    const byName = {};
+    for (const [name, h] of Object.entries(historyData || {})) {
+        if (!h || name === 'global') continue;
+        let pts = (h.short || []).filter(p => p && p.t >= cutoff);
+        if (!pts.length) pts = (h.long || []).filter(p => p && p.t >= cutoff);
+        if (!pts.length) continue;
+        let sum = 0;
+        for (const p of pts) sum += (Number(p.rx) || 0) + (Number(p.tx) || 0);
+        byName[name] = sum / pts.length;
+    }
+    const out = {};
+    for (const c of (Array.isArray(lastClientsSnapshot) ? lastClientsSnapshot : [])) {
+        const name = String((c && c.name) || '');
+        const ip = String((c && c.ip) || '');
+        if (!IPV4_RE.test(ip)) continue;
+        const v = byName[name];
+        if (v > 0) out[ip] = v;
+    }
+    return out;
+}
+
 // Распределение: сохраняем выбор пользователя, пока выход жив; новых и
 // клиентов упавшего выхода отправляем на наименее загруженный выход.
 // В режиме «по ширине канала» клиенты делятся пропорционально capacity,
@@ -3636,6 +3664,7 @@ function cascadeBalancePlanOpts(state) {
 function cascadeBalanceAssignments(exits, ips, current, manual, opts) {
     const o = opts || {};
     const capacityOf = e => Math.max(0, Number((o.capacities || {})[e.id]) || 0);
+    const loadOf = ip => Math.max(0, Number((o.loads || {})[ip]) || 0);
     const pool = (exits || []).filter(e => e.healthy);
     const use = pool.length ? pool : (exits || []);
     const weighted = o.method === 'bandwidth' ? use.filter(e => capacityOf(e) > 0) : [];
@@ -3645,6 +3674,7 @@ function cascadeBalanceAssignments(exits, ips, current, manual, opts) {
     const assignments = {};
     const manualMap = manual && typeof manual === 'object' ? manual : {};
     const sorted = [...new Set((ips || []).filter(Boolean))].sort();
+    // 1. Ручные привязки неприкосновенны.
     for (const ip of sorted) {
         const chosen = manualMap[ip];
         if (chosen && use.some(e => e.id === chosen)) {
@@ -3652,17 +3682,48 @@ function cascadeBalanceAssignments(exits, ips, current, manual, opts) {
             counts[chosen] = (counts[chosen] || 0) + 1;
         }
     }
+    // 2. Между перетасовками сохраняем текущее распределение: тик раз в 15 с
+    //    больше не тасует всех, он только добирает новых и уводит с упавших.
+    if (o.keepExisting) {
+        for (const ip of sorted) {
+            if (assignments[ip]) continue;
+            const cur = current && current[ip];
+            if (cur && use.some(e => e.id === cur)) {
+                assignments[ip] = cur;
+                counts[cur] = (counts[cur] || 0) + 1;
+            }
+        }
+    }
+    // 3. Остальные: по средней нагрузке клиента (если есть) или по числу
+    //    клиентов — в обоих случаях пропорционально ёмкости выхода.
+    const loads = {};
     for (const ip of sorted) {
-        if (assignments[ip] || !target.length) continue;
-        const next = weighted.length
-            ? target.slice().sort((a, b) =>
-                ((counts[a.id] + 1) / capacityOf(a)) - ((counts[b.id] + 1) / capacityOf(b))
-            )[0]
-            : target.slice().sort((a, b) =>
-                (counts[a.id] - counts[b.id]) || String(a.name).localeCompare(String(b.name))
+        if (assignments[ip]) loads[assignments[ip]] = (loads[assignments[ip]] || 0) + loadOf(ip);
+    }
+    const rest = sorted.filter(ip => !assignments[ip]);
+    if (o.loads && Object.keys(o.loads).length && weighted.length) {
+        rest.sort((a, b) => loadOf(b) - loadOf(a) || String(a).localeCompare(String(b)));
+        for (const ip of rest) {
+            const add = loadOf(ip);
+            const next = target.slice().sort((a, b) =>
+                ((loads[a.id] || 0) + add) / capacityOf(a) - ((loads[b.id] || 0) + add) / capacityOf(b)
             )[0];
-        assignments[ip] = next.id;
-        counts[next.id] = (counts[next.id] || 0) + 1;
+            assignments[ip] = next.id;
+            counts[next.id] = (counts[next.id] || 0) + 1;
+            loads[next.id] = (loads[next.id] || 0) + add;
+        }
+    } else {
+        for (const ip of rest) {
+            const next = weighted.length
+                ? target.slice().sort((a, b) =>
+                    ((counts[a.id] + 1) / capacityOf(a)) - ((counts[b.id] + 1) / capacityOf(b))
+                )[0]
+                : target.slice().sort((a, b) =>
+                    (counts[a.id] - counts[b.id]) || String(a.name).localeCompare(String(b.name))
+                )[0];
+            assignments[ip] = next.id;
+            counts[next.id] = (counts[next.id] || 0) + 1;
+        }
     }
     return { assignments, counts, manual: manualMap };
 }
@@ -3671,7 +3732,7 @@ function cascadeBalanceStatus(force) {
     const state = cascadeBalanceRead();
     const exits = cascadeExitSnapshot(force);
     const ips = cascadeClientIps();
-    const plan = cascadeBalanceAssignments(exits, ips, state.assignments, state.manual, cascadeBalancePlanOpts(state));
+    const plan = cascadeBalanceAssignments(exits, ips, state.assignments, state.manual, { ...cascadeBalancePlanOpts(state), keepExisting: true });
     return {
         mode: state.mode,
         enabled: state.mode === 'balance',
@@ -3695,6 +3756,8 @@ function cascadeBalanceStatus(force) {
         manual: plan.manual,
         method: state.method || 'clients',
         intervalHours: state.intervalHours || 24,
+        dailyAt: '00:00 MSK',
+        lastDailyRebalance: state.lastDailyRebalance || '',
         updatedAt: state.updatedAt
     };
 }
@@ -5391,7 +5454,7 @@ async function cascadeBalanceTick() {
     try {
         const state = cascadeBalanceRead();
         const exits = cascadeExitSnapshot(true);
-        const plan = cascadeBalanceAssignments(exits, cascadeClientIps(), state.assignments, state.manual, cascadeBalancePlanOpts(state));
+        const plan = cascadeBalanceAssignments(exits, cascadeClientIps(), state.assignments, state.manual, { ...cascadeBalancePlanOpts(state), keepExisting: true });
         const healthy = exits.filter(e => e.healthy).map(e => e.id).join(',');
         const policy = String(shTry('iptables', ['-t', 'mangle', '-S', 'AWG_POLICY']) || '');
         sig = healthy + '|' + JSON.stringify(plan.assignments) +
@@ -5399,7 +5462,7 @@ async function cascadeBalanceTick() {
             (policy.includes('-A AWG_POLICY') ? '' : '|no-policy');
         if (sig === cascadeBalanceSig) return;
         cascadeBalanceBusy = true;
-        const res = await cascadeBalanceReapply();
+        const res = await cascadeBalanceReapply({ keepExisting: true });
         cascadeBalanceSig = (res && res.sig) || sig;
     } catch (e) {
         // Не повторяем каждые 15 секунд: скрипт тяжёлый, а панель должна жить.
@@ -5437,10 +5500,58 @@ async function cascadeCapacityTick(force) {
         cascadeCapacityBusy = false;
     }
     if (tested) {
-        try { await cascadeBalanceReapply(true); } catch (e) { /* ignore */ }
+        try { await cascadeBalanceReapply({ clientsOnly: true, keepExisting: true }); } catch (e) { /* ignore */ }
     }
 }
 setInterval(cascadeCapacityTick, 10 * 60 * 1000).unref();
+
+// Суточная перетасовка: раз в день в 00:00 по Москве (UTC+3, без перехода на
+// летнее время). Свежие ёмкости каналов + средняя нагрузка клиентов за сутки.
+// Между перетасовками тик только добирает новых и уводит клиентов с упавших
+// выходов — существующие привязки не трогаются.
+function mskNow() { return new Date(Date.now() + 3 * 3600 * 1000); }
+function mskDateKey() { return mskNow().toISOString().slice(0, 10); }
+let cascadeDailyBusy = false;
+async function cascadeDailyRebalance(force) {
+    if (cascadeDailyBusy || TEST_MODE || DEMO_MODE) return { skipped: 'busy' };
+    if (cascadeRole() !== 'ru' || !existingCascadeConf()) return { skipped: 'role' };
+    const state = cascadeBalanceRead();
+    if (state.mode !== 'balance') return { skipped: 'mode' };
+    const day = mskDateKey();
+    if (!force && state.lastDailyRebalance === day) return { skipped: 'done', day };
+    cascadeDailyBusy = true;
+    try {
+        if (state.method === 'bandwidth') {
+            try { await cascadeCapacityTick(true); } catch (e) { /* берём прошлые значения */ }
+        }
+        const fresh = cascadeBalanceRead();
+        const exits = cascadeExitSnapshot(true);
+        const ips = cascadeClientIps();
+        const loads = clientAvgLoads(24 * 3600);
+        const plan = cascadeBalanceAssignments(exits, ips, fresh.assignments, fresh.manual, {
+            method: fresh.method === 'bandwidth' ? 'bandwidth' : 'clients',
+            capacities: fresh.capacities,
+            loads,
+            keepExisting: false
+        });
+        const oldKeys = Object.keys(fresh.assignments || {});
+        const newKeys = Object.keys(plan.assignments || {});
+        const changed = oldKeys.length !== newKeys.length ||
+            ips.some(ip => (plan.assignments[ip] || '') !== (fresh.assignments[ip] || ''));
+        cascadeBalanceWrite({ mode: 'balance', assignments: plan.assignments, manual: fresh.manual, lastDailyRebalance: day });
+        cascadeBalanceSig = '';
+        if (changed) await cascadeBalanceReapply({ keepExisting: true });
+        return { ok: true, day, changed, assignments: plan.assignments, loads };
+    } finally {
+        cascadeDailyBusy = false;
+    }
+}
+setInterval(() => {
+    try {
+        if (mskNow().getUTCHours() !== 0) return;
+        cascadeDailyRebalance(false).catch(() => { /* попробуем в следующую минуту */ });
+    } catch (e) { /* ignore */ }
+}, 60 * 1000).unref();
 
 function cascade2EuDetails(det) {
     const out = {
@@ -7216,18 +7327,23 @@ function cascadeScriptExtraNets() {
     return m ? m[1].split(/\n/).map(s => s.trim()).filter(Boolean) : [];
 }
 
-async function cascadeBalanceReapply(clientsOnly = false) {
+async function cascadeBalanceReapply(arg) {
+    const opts = typeof arg === 'boolean' ? { clientsOnly: arg } : (arg || {});
     const state = cascadeBalanceRead();
     if (state.mode !== 'balance') throw new Error('Балансировка не включена');
     const exits = cascadeExitSnapshot(true);
     if (!exits.length) throw new Error('Нет выходов каскада');
-    const plan = cascadeBalanceAssignments(exits, cascadeClientIps(), state.assignments, state.manual, cascadeBalancePlanOpts(state));
+    const plan = cascadeBalanceAssignments(exits, cascadeClientIps(), state.assignments, state.manual, {
+        ...cascadeBalancePlanOpts(state),
+        keepExisting: !!opts.keepExisting,
+        loads: opts.loads || {}
+    });
     cascadeBalanceWrite({ mode: 'balance', assignments: plan.assignments, manual: state.manual });
     const script = cascadeBalanceScript(cascadeScriptIfaces(), cascadeScriptExtraNets(), exits, plan.assignments);
     writeRootFile(ROUTING_SCRIPT, script, '0755');
     // Для смены выхода клиента не скачиваем RU-список заново: это делает
     // полный запуск и таймер. Иначе кнопка «Применить» висит минутами.
-    const out = await runScriptAsync('sudo', [ROUTING_SCRIPT, clientsOnly ? '--clients-only' : '--no-list'], { timeout: 180000 });
+    const out = await runScriptAsync('sudo', [ROUTING_SCRIPT, opts.clientsOnly ? '--clients-only' : '--no-list'], { timeout: 180000 });
     if (!out.ok) {
         try { writeRootFile('/root/awg/balance-error.log', out.out || out.error, '0600'); } catch (e) { /* ignore */ }
         throw new Error('awg-routing: ' + (out.error || out.out).slice(-400));
@@ -7287,6 +7403,7 @@ async function cascadeBalanceApply() {
     try { teardownRouting(); } catch (e) { /* ignore */ }
     const exits = cascadeExitSnapshot(true);
     const state = cascadeBalanceRead();
+    // Включение балансировки — полное распределение (не «сохранить как было»).
     const plan = cascadeBalanceAssignments(exits, cascadeClientIps(), state.assignments, state.manual, cascadeBalancePlanOpts(state));
     const script = cascadeBalanceScript(ifaces, extra, exits, plan.assignments);
     writeRootFile(ROUTING_SCRIPT, script, '0755');
@@ -7354,7 +7471,7 @@ function cascadeBalanceSwitchClient(ip, exitId) {
     else state.manual[ip] = exitId;
     cascadeBalanceWrite({ mode: state.mode, assignments: state.assignments, manual: state.manual });
     cascadeBalanceSig = '';
-    return cascadeBalanceReapply(true);
+    return cascadeBalanceReapply({ clientsOnly: true, keepExisting: true });
 }
 
 function teardownRouting() {
@@ -9600,6 +9717,20 @@ app.post('/api/cascade/failover/check', checkAuth, requireAdmin, async (req, res
 app.get('/api/cascade/balance', checkAuth, (req, res) => {
     try { res.json({ success: true, ...cascadeBalanceStatus(false) }); }
     catch (e) { res.status(500).json({ error: e.message || 'Ошибка чтения балансировки' }); }
+});
+
+// Ручной запуск суточной перетасовки (та же логика, что в 00:00 MSK).
+app.post('/api/cascade/balance/rebalance', checkAuth, requireAdmin, async (req, res) => {
+    try {
+        const result = await cascadeDailyRebalance(true);
+        if (result && result.skipped) {
+            return res.status(409).json({ error: 'Перетасовка недоступна: ' + result.skipped, ...result });
+        }
+        auditLog(req, 'Каскад: ручная перетасовка клиентов по нагрузке');
+        res.json({ success: true, ...result, status: cascadeBalanceStatus(true) });
+    } catch (e) {
+        res.status(500).json({ error: 'Не удалось перераспределить: ' + (e.message || String(e)) });
+    }
 });
 
 app.get('/api/cascade/balance/diag', checkAuth, requireAdmin, (req, res) => {
