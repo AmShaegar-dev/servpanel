@@ -1080,7 +1080,13 @@ async function keeneticMoveTunnel(id, name, dir) {
     d.animate = true;
     keeneticApplyRouter(res.router);
     render();
-    showToast('Приоритет обновлён');
+    if (res.applied) {
+      const a = res.applied;
+      showToast('Маршруты переведены на ' + (a.backup || name) + ': DNS ' + (a.dns || 0) + ', статических ' + (a.statics || 0) + ', политик ' + (a.policies || 0));
+    } else {
+      showToast('Приоритет туннелей сохранён');
+    }
+    if (res.warning) showToast(res.warning);
   } catch (e) {
     showToast(e.message || 'Не удалось изменить приоритет');
   }
@@ -1156,6 +1162,7 @@ function keeneticFailover() {
       keeneticApplyRouter(res.router);
       render();
       showToast('Маршрутизация переведена на ' + (res.backupLabel || res.backup) + ' — правил: ' + res.updated);
+      if (res.warning) showToast(res.warning);
     } catch (e) {
       showToast(e.message || 'Не удалось переключить маршрутизацию');
     }
