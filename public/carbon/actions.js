@@ -2705,6 +2705,42 @@ async function carbonCascadeConfigEdit() {
   });
 }
 
+async function carbonCascadePeerAddress(presetName) {
+  let list = [];
+  try {
+    const d = await api('/api/clients');
+    list = Array.isArray(d) ? d : ((d && d.clients) || []);
+  } catch (e) {
+    list = (typeof carbon !== 'undefined' && carbon.clients) ? carbon.clients : [];
+  }
+  const options = list.filter(x => x && x.name).map(x => ({
+    value: x.name,
+    label: x.name + (x.ip ? ' — ' + x.ip : '')
+  }));
+  if (!options.length) options.push({ value: 'ru_host', label: 'ru_host' });
+  const preferred = presetName && options.some(o => o.value === presetName)
+    ? presetName
+    : (options.some(o => o.value === 'ru_host') ? 'ru_host' : options[0].value);
+  showCarbonForm({
+    title: 'Исправить адрес клиента каскада',
+    sub: 'Нужен адрес с RU-стороны: панель RU → «Каскад» → «Изменить awg1» → строка Address. На EU адрес пира должен совпадать с ним.',
+    fields: [
+      { name: 'name', label: 'Клиент каскада на EU', type: 'select', value: preferred, options },
+      { name: 'address', label: 'Адрес с RU (Address)', placeholder: '172.16.17.2' }
+    ],
+    submitText: 'Исправить адрес',
+    onSubmit: async v => {
+      const res = await api('/api/cascade/peer/address', {
+        method: 'POST',
+        body: { name: v.name, address: v.address }
+      });
+      const msg = 'Адрес «' + res.name + '» исправлен: ' + res.address;
+      if (res.warning) showToast(res.warning);
+      else await carbonRefresh(msg);
+    }
+  });
+}
+
 async function carbonCascadeBackupAdd() {
   const f = carbon.cascade && carbon.cascade.failover;
   if (f && f.applicable === false) throw new Error(f.reason || 'Резервирование недоступно');
@@ -3024,6 +3060,7 @@ document.addEventListener('click', async event => {
     else if (action === 'cascade-progress') await carbonCascadeProgress();
     else if (action === 'cascade-manual') await carbonCascadeManual();
     else if (action === 'cascade-config-edit') await carbonCascadeConfigEdit();
+    else if (action === 'cascade-peer-address') await carbonCascadePeerAddress(btn.dataset.name || '');
     else if (action === 'cascade-ifaces-save') await carbonCascadeIfacesSave();
     else if (action === 'cascade-list-refresh') await carbonCascadeListRefresh();
     else if (action === 'cascade-schedule-save') await carbonCascadeScheduleSave();

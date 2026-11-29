@@ -7963,6 +7963,78 @@ app.post('/api/cascade/peer', checkAuth, requireAdmin, async (req, res) => {
     }
 });
 
+// Починка адреса клиента каскада. На EU AllowedIPs пира должен совпадать
+// с Address на RU-стороне (awg1.conf). Если они разошлись — рукопожатие есть,
+// а трафик отбрасывается. Меняем только один пир и применяем через syncconf,
+// без перезапуска интерфейса и без разрыва остальных клиентов.
+app.post('/api/cascade/peer/address', checkAuth, requireAdmin, async (req, res) => {
+    const body = req.body || {};
+    const name = String(body.name || '').trim();
+    const raw = String(body.address || '').trim();
+    if (!/^[A-Za-z0-9_.-]{1,40}$/.test(name)) {
+        return res.status(400).json({ error: 'Некорректное имя клиента каскада' });
+    }
+    const m = raw.match(/^(\d{1,3}(?:\.\d{1,3}){3})(?:\/\d{1,2})?$/);
+    if (!m || m[1].split('.').some(x => Number(x) > 255)) {
+        return res.status(400).json({ error: 'Укажите IPv4-адрес, например 172.16.17.2' });
+    }
+    const addr = m[1];
+    if (DEMO_MODE) return res.json({ success: true, name, address: addr, applied: true });
+    const confPath = path.join(AWG_CONF_DIR, 'awg0.conf');
+    const text = readTextSafe(confPath);
+    if (!text) return res.status(400).json({ error: 'awg0.conf не найден' });
+    const parts = text.split(/(?=^\[Peer\]\s*$)/m);
+    let found = false;
+    let changed = false;
+    const next = parts.map(part => {
+        if (!/^\[Peer\]\s*$/m.test(part)) return part;
+        const peerName = (part.match(/^\s*#_Name\s*=\s*(\S+)\s*$/m) || [])[1];
+        if (peerName !== name) return part;
+        if (!/^\s*AllowedIPs\s*=/m.test(part)) return part;
+        found = true;
+        const fixed = part.replace(/^\s*AllowedIPs\s*=.*$/m, 'AllowedIPs = ' + addr + '/32');
+        if (fixed !== part) changed = true;
+        return fixed;
+    }).join('');
+    if (!found) {
+        return res.status(404).json({ error: 'В awg0.conf нет пира ' + name + ' с AllowedIPs' });
+    }
+    const busy = new Set();
+    for (const part of parts) {
+        if (!/^\[Peer\]\s*$/m.test(part)) continue;
+        const peerName = (part.match(/^\s*#_Name\s*=\s*(\S+)\s*$/m) || [])[1];
+        if (peerName === name) continue;
+        for (const hit of part.matchAll(/^\s*AllowedIPs\s*=\s*([0-9.]+)\//gm)) busy.add(hit[1]);
+    }
+    if (busy.has(addr)) {
+        return res.status(409).json({ error: 'Адрес ' + addr + ' уже занят другим пиром в awg0.conf' });
+    }
+    if (changed) writeRootFile(confPath, next, '0600');
+    // Копия клиентского конфига на этом сервере — чтобы совпадала с RU.
+    const clientConf = path.join(AWG_DIR, name + '.conf');
+    const cc = readTextSafe(clientConf);
+    if (cc) {
+        writeRootFile(clientConf, cc.replace(/^\s*Address\s*=.*$/m, 'Address = ' + addr + '/32'), '0600');
+        for (const ext of ['.vpnuri', '.vpnuri.png']) {
+            try { fs.unlinkSync(path.join(AWG_DIR, name + ext)); } catch (e) { /* ignore */ }
+        }
+    }
+    let applied = false;
+    let applyError = '';
+    try {
+        sh('sudo', ['bash', '-c',
+            'awg-quick strip awg0 > /tmp/awg0.peerfix && awg syncconf awg0 /tmp/awg0.peerfix; rm -f /tmp/awg0.peerfix']);
+        applied = true;
+    } catch (e) {
+        applyError = String(e.stderr || e.message || '').trim().slice(0, 300);
+    }
+    auditLog(req, 'Каскад: адрес пира ' + name + ' исправлен на ' + addr);
+    res.json({
+        success: true, name, address: addr, applied,
+        warning: applied ? '' : ('Конфиг сохранён, но применить без перезапуска не удалось: ' + applyError)
+    });
+});
+
 // Каскад по SSH: панель накатывает EU, создаёт ru_host и поднимает вход.
 // Проверка SSH до второй стороны до запуска сборки: понятная причина.
 app.post('/api/cascade/ssh-check', checkAuth, requireAdmin, async (req, res) => {
