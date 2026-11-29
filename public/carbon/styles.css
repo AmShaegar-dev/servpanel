@@ -657,9 +657,10 @@ b.checklist-muted{color:var(--text-2)}
 .cascade-name{font-size:14px;font-weight:800;margin-top:10px;letter-spacing:-.01em}
 .cascade-ip{font:500 9.5px/1.4 var(--mono);color:var(--text-2);margin-top:2px;word-break:break-all}
 .cascade-meta{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
-.cascade-meta span{padding:3px 6px;border-radius:6px;background:var(--surface-3);font:500 8px/1 var(--mono);color:var(--text-2)}
-.cascade-server-foot{margin-top:auto;padding-top:9px;display:flex;align-items:center;justify-content:space-between;gap:6px}
-.cascade-note{font:500 8px/1.35 var(--mono);color:var(--text-3)}
+.cascade-meta span{padding:3px 6px;border-radius:6px;background:var(--surface-3);font:500 8px/1 var(--mono);color:var(--text-2);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cascade-server-foot{margin-top:auto;padding-top:9px;display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.cascade-server-foot>div{flex:0 0 auto}
+.cascade-note{font:500 8px/1.35 var(--mono);color:var(--text-3);min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cascade-mini-btn{width:24px;height:24px;border:1px solid var(--line-2);border-radius:7px;display:grid;place-items:center;color:var(--text-2);background:var(--surface-2)}
 .cascade-mini-btn:hover{border-color:var(--line-3);color:var(--text)}
 .cascade-mini-btn .ico{width:12px;height:12px}

@@ -997,6 +997,7 @@ let lastClientsSnapshot = [];
 const TRAFFIC_SPLIT_FILE = path.join(DATA_DIR, '.traffic_split.json');
 const CLIENT_LIMITS_FILE = path.join(DATA_DIR, '.client_limits.json');
 const CLIENT_ISOLATION_FILE = path.join(DATA_DIR, '.client_isolation.json');
+const CLIENT_DISABLED_FILE = path.join(DATA_DIR, '.client_disabled.json');
 // MTU клиентских конфигов: { default: 1200, clients: { имя: 1200 } }.
 // Хранится отдельно, чтобы переживать regen/rename конфигов установщиком.
 const CLIENT_MTU_FILE = path.join(DATA_DIR, '.client_mtu.json');
@@ -3498,11 +3499,20 @@ function cascadeBackupsWrite(list) {
 const CASCADE_BALANCE_FILE = path.join(DATA_DIR, '.cascade_balance.json');
 
 function normalizePingTargets(value) {
-    const raw = Array.isArray(value) ? value.join(',') : String(value || '');
+    const raw = Array.isArray(value) ? value.join('\n') : String(value || '');
     const list = raw.split(/[\s,;]+/)
         .map(s => s.trim())
+        .filter(Boolean)
+        .map(s => {
+            // Принимаем и ссылки: https://web.telegram.org/path -> web.telegram.org
+            let t = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+            t = t.split('/')[0].split('?')[0].split('#')[0];
+            if (/^\[[^\]]+\](?::\d+)?$/.test(t)) t = t.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1');
+            else if (/^[^:]+:\d+$/.test(t)) t = t.replace(/:\d+$/, '');
+            return t.replace(/\.+$/, '');
+        })
         .filter(s => s && /^[A-Za-z0-9._:-]{1,253}$/.test(s));
-    return [...new Set(list)].slice(0, 6);
+    return [...new Set(list)].slice(0, 10);
 }
 
 function cascadeBalanceRead() {
@@ -9969,7 +9979,10 @@ app.post('/api/cascade/balance/settings', checkAuth, requireAdmin, (req, res) =>
     }
     if (body.pingTargets !== undefined) {
         const targets = normalizePingTargets(body.pingTargets);
-        state.pingTargets = targets.length ? targets : ['1.1.1.1', '8.8.8.8'];
+        if (!targets.length) {
+            return res.status(400).json({ error: 'Укажите хотя бы один корректный адрес для проверки (IP или домен)' });
+        }
+        state.pingTargets = targets;
     }
     if (state.method !== prevMethod) state.capacityCheckedAt = 0;
     cascadeBalanceWrite(state);
@@ -11098,7 +11111,7 @@ app.get('/api/clients', checkAuth, (req, res) => {
                 block_ru: ruBlockMap[c.ip] === true
             };
         });
-        res.json(attachClientSpeeds(attachClientSplit(withLimits)));
+        res.json(applyClientDisabled(attachClientSpeeds(attachClientSplit(withLimits))));
     } catch (e) { res.status(500).json({ error: 'Ошибка чтения клиентов' }); }
 });
 
@@ -11250,10 +11263,33 @@ app.post('/api/clients/:name/rename', checkAuth, (req, res) => {
             }
         } catch (e) { /* ignore */ }
         try { applyStoredClientMtu(newName); } catch (e) { /* ignore */ }
+        // Выключенный клиент отсутствует в awg0.conf — переносим его профиль
+        // в файле состояния на новое имя.
+        try {
+            const dis = readClientDisabled();
+            if (dis[oldName]) {
+                const rec = dis[oldName];
+                rec.block = String(rec.block || '').replace(/^(\s*#_Name\s*=\s*)\S+/m, '$1' + newName);
+                dis[newName] = rec;
+                delete dis[oldName];
+                writeClientDisabled(dis);
+            }
+        } catch (e) { /* ignore */ }
         auditLog(req, `Клиент ${oldName} переименован в ${newName}`);
         res.json({ success: true, name: newName });
     } catch (e) {
         res.status(500).json({ error: 'Ошибка переименования: ' + (e.stdout || e.message) });
+    }
+});
+
+app.post('/api/clients/:name/disabled', checkAuth, requireAdmin, (req, res) => {
+    try {
+        const disabled = !!(req.body && req.body.disabled);
+        const r = setClientDisabled(req.params.name, disabled);
+        auditLog(req, `Клиент ${r.name}: ${disabled ? 'выключен' : 'включён'}`);
+        res.json({ success: true, ...r, clients: applyClientDisabled([]) });
+    } catch (e) {
+        res.status(400).json({ error: e.message || 'Не удалось изменить состояние клиента' });
     }
 });
 
@@ -11442,6 +11478,103 @@ app.delete('/api/delete/:name', checkAuth, (req, res) => {
         }
     });
 });
+
+function readClientDisabled() {
+    try {
+        const j = JSON.parse(fs.readFileSync(CLIENT_DISABLED_FILE, 'utf8').replace(/^\uFEFF/, ''));
+        return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+    } catch (e) { return {}; }
+}
+
+function writeClientDisabled(value) {
+    try { writeJson(CLIENT_DISABLED_FILE, value || {}, 0o600); } catch (e) { /* ignore */ }
+}
+
+// Помечает выключенных клиентов в списках и обнуляет их счётчики: пира на
+// интерфейсе нет, handshake и трафик показывать нечего.
+function applyClientDisabled(list) {
+    const disabled = readClientDisabled();
+    const items = Array.isArray(list) ? list.map(c => ({ ...c })) : [];
+    const names = new Set(items.map(c => String(c && c.name || '')));
+    for (const [name, rec] of Object.entries(disabled)) {
+        const item = items.find(c => c && c.name === name);
+        if (item) {
+            item.disabled = true;
+            item.status = 'Выключен';
+            item.status_code = 'disabled';
+            item.rx = 0;
+            item.tx = 0;
+            item.last_handshake = 0;
+            item.rx_speed = 0;
+            item.tx_speed = 0;
+            item.total_speed = 0;
+        } else if (!names.has(name)) {
+            items.push({
+                name,
+                ip: String((rec && rec.ip) || ''),
+                client_ipv6: '',
+                status: 'Выключен',
+                status_code: 'disabled',
+                disabled: true,
+                rx: 0,
+                tx: 0,
+                last_handshake: 0,
+                rx_speed: 0,
+                tx_speed: 0,
+                total_speed: 0,
+                has_vpnuri: fs.existsSync(path.join(AWG_DIR, name + '.vpnuri'))
+            });
+            names.add(name);
+        }
+    }
+    return items;
+}
+
+// Выключение/включение клиента: пир убирается из awg0.conf (профиль клиента
+// сохраняется в .client_disabled.json) либо возвращается обратно. Интерфейс
+// перечитывает конфигурацию через syncconf, остальные клиенты не рвутся.
+function setClientDisabled(name, disabled) {
+    const safe = String(name || '');
+    if (!/^[A-Za-z0-9_-]{1,63}$/.test(safe)) throw new Error('Некорректное имя клиента');
+    if (/^ru_host/i.test(safe)) throw new Error('Транспортный клиент каскада выключать нельзя');
+    const confPath = path.join(AWG_CONF_DIR, 'awg0.conf');
+    const text = readTextSafe(confPath);
+    if (!text) throw new Error('awg0.conf не найден');
+    const parts = text.split(/(?=^\[Peer\]\s*$)/m);
+    const meta = readClientDisabled();
+    const idx = parts.findIndex(part => {
+        if (!/^\[Peer\]\s*$/m.test(part)) return false;
+        const nm = (part.match(/^\s*#_Name\s*=\s*(\S+)\s*$/m) || [])[1];
+        return nm === safe;
+    });
+    let ip = '';
+    if (disabled) {
+        if (idx < 0) {
+            if (meta[safe]) return { name: safe, disabled: true, changed: false, ip: String(meta[safe].ip || '') };
+            throw new Error('Клиент не найден на интерфейсе awg0');
+        }
+        const block = parts[idx].trimEnd();
+        ip = (block.match(/^\s*AllowedIPs\s*=\s*([0-9.]+)/m) || [])[1] || '';
+        meta[safe] = { block, ip, at: Date.now() };
+        parts.splice(idx, 1);
+    } else {
+        const rec = meta[safe];
+        if (!rec) return { name: safe, disabled: false, changed: false, ip: '' };
+        const block = String(rec.block || '');
+        if (!/^\[Peer\]/m.test(block)) throw new Error('Сохранённый профиль клиента повреждён');
+        ip = String(rec.ip || '');
+        parts.push('\n' + block + '\n');
+        delete meta[safe];
+    }
+    const next = parts.join('').replace(/\n{3,}/g, '\n\n');
+    writeRootFile(confPath, next, '0600');
+    writeClientDisabled(meta);
+    try {
+        sh('sudo', ['bash', '-c',
+            'awg-quick strip awg0 > /tmp/awg0.clientstate && awg syncconf awg0 /tmp/awg0.clientstate; rm -f /tmp/awg0.clientstate']);
+    } catch (e) { /* конфиг сохранён, применится при рестарте */ }
+    return { name: safe, disabled: !!disabled, changed: true, ip };
+}
 
 function readClientLimits() {
     try {
@@ -12144,7 +12277,7 @@ app.get('/api/stats', checkAuth, (req, res) => {
                 const isoPeers = iso && typeof iso === 'object' && Array.isArray(iso.peers) ? iso.peers.filter(p => IPV4_RE.test(String(p))) : [];
                 return { ...c, isolation_mode: isoMode, isolation_peers: isoPeers };
             });
-            res.json(attachClientSpeeds(withIsolation));
+            res.json(applyClientDisabled(attachClientSpeeds(withIsolation)));
         } catch (e) { res.status(500).json({ error: 'Ошибка парсинга' }); }
     });
 });

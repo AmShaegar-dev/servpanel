@@ -941,6 +941,7 @@ async function carbonClientRename(name) {
       ] },
       { name: 'peers', label: 'Кому разрешить (для «Открытый+»)', type: 'checkboxes', value: selectedPeers, options: peerOptions, showWhen: { field: 'isolation', value: 'open-plus' } },
       { name: 'blockRu', label: 'Блокировать RU-адреса (российский трафик отбрасывать)', type: 'checkbox', value: !!(blockRu && blockRu.enabled) },
+      { name: 'disabled', label: 'Клиент выключен (доступ закрыт, профиль сохраняется)', type: 'checkbox', value: !!client.disabled },
       ...(balanceMode ? [{ name: 'exitId', label: 'Выход каскада', type: 'select', value: exitValue, options: exitOptions }] : []),
       { name: 'reset', label: 'Сбросить использованный трафик', type: 'checkbox', value: false }
     ],
@@ -953,6 +954,9 @@ async function carbonClientRename(name) {
       const isoRes = await api('/api/clients/' + encodeURIComponent(name) + '/isolation', { method: 'POST', body: { mode, peers } });
       if (v.newName !== name) {
         await api('/api/clients/' + encodeURIComponent(name) + '/rename', { method: 'POST', body: { newName: v.newName } });
+      }
+      if (!!v.disabled !== !!client.disabled) {
+        await api('/api/clients/' + encodeURIComponent(v.newName) + '/disabled', { method: 'POST', body: { disabled: !!v.disabled } });
       }
       if (!!v.blockRu !== !!(blockRu && blockRu.enabled)) {
         await api('/api/clients/' + encodeURIComponent(v.newName) + '/rublock', { method: 'POST', body: { enabled: !!v.blockRu } });
