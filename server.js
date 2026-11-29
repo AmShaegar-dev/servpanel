@@ -11058,7 +11058,7 @@ app.post('/api/create-bulk', checkAuth, (req, res) => {
 // ---------------------------------------------------------------------------
 // Клиенты: список (list + stats), ключ vpn://, переименование, удаление
 // ---------------------------------------------------------------------------
-app.get('/api/clients', checkAuth, (req, res) => {
+app.get('/api/clients', checkAuth, async (req, res) => {
     if (DEMO_MODE) {
         return res.json(demoClients.map(c => ({
             name: c.name, ip: c.ip, client_ipv6: '', status: c.status, status_code: c.status_code,
@@ -11066,14 +11066,7 @@ app.get('/api/clients', checkAuth, (req, res) => {
         })));
     }
     try {
-        let list = [];
-        let stats = [];
-        try { list = JSON.parse(sh('sudo', ['bash', MANAGE, 'list', '--json'], { maxBuffer: 16 * 1024 * 1024 })); } catch (e) { list = []; }
-        try {
-            const s = sh('sudo', ['bash', MANAGE, 'stats', '--json'], { maxBuffer: 16 * 1024 * 1024 });
-            const i = s.indexOf('[');
-            if (i !== -1) stats = JSON.parse(s.substring(i));
-        } catch (e) { stats = []; }
+        const [list, stats] = await Promise.all([manageListAsync(), manageStatsAsync()]);
         const byName = {};
         stats.forEach(s => { byName[s.name] = s; });
         const merged = list.map(l => {
@@ -11275,6 +11268,7 @@ app.post('/api/clients/:name/rename', checkAuth, (req, res) => {
                 writeClientDisabled(dis);
             }
         } catch (e) { /* ignore */ }
+        invalidateClientState();
         auditLog(req, `Клиент ${oldName} переименован в ${newName}`);
         res.json({ success: true, name: newName });
     } catch (e) {
@@ -11563,6 +11557,15 @@ function setClientDisabled(name, disabled) {
         const block = String(rec.block || '');
         if (!/^\[Peer\]/m.test(block)) throw new Error('Сохранённый профиль клиента повреждён');
         ip = String(rec.ip || '');
+        // Пока клиент был выключен, его адрес мог занять новый клиент.
+        // Включать с тем же IP нельзя — получится конфликт в awg0.conf.
+        if (ip) {
+            const clash = parts.some(part => /^\[Peer\]\s*$/m.test(part)
+                && new RegExp('^\\s*AllowedIPs\\s*=\\s*' + ip.replace(/\./g, '\\.') + '/', 'm').test(part));
+            if (clash) {
+                throw new Error('Адрес ' + ip + ' уже занят другим клиентом. Пересоздайте профиль или освободите адрес.');
+            }
+        }
         parts.push('\n' + block + '\n');
         delete meta[safe];
     }
@@ -11573,6 +11576,7 @@ function setClientDisabled(name, disabled) {
         sh('sudo', ['bash', '-c',
             'awg-quick strip awg0 > /tmp/awg0.clientstate && awg syncconf awg0 /tmp/awg0.clientstate; rm -f /tmp/awg0.clientstate']);
     } catch (e) { /* конфиг сохранён, применится при рестарте */ }
+    invalidateClientState();
     return { name: safe, disabled: !!disabled, changed: true, ip };
 }
 
@@ -11802,15 +11806,98 @@ function attachClientSpeeds(clients) {
     });
 }
 
+function parseManageList(text) {
+    try {
+        const j = JSON.parse(String(text || ''));
+        return Array.isArray(j) ? j : [];
+    } catch (e) { return []; }
+}
+
+function parseManageStats(text) {
+    const s = String(text || '');
+    const i = s.indexOf('[');
+    if (i === -1) return [];
+    try {
+        const j = JSON.parse(s.substring(i));
+        return Array.isArray(j) ? j : [];
+    } catch (e) { return []; }
+}
+
+const MANAGE_CACHE_MS = 4000;
+const manageCacheState = { list: null, listAt: 0, stats: null, statsAt: 0 };
+
+function invalidateManageCache() {
+    manageCacheState.listAt = 0;
+    manageCacheState.statsAt = 0;
+}
+
+// После изменения состава клиентов снимок и кэш `manage` не должны
+// показывать старое состояние: иначе включённый клиент «не появляется».
+function invalidateClientState() {
+    invalidateManageCache();
+    lastClientsSnapshot = [];
+}
+
+function manageListSync(force) {
+    if (!force && manageCacheState.list && Date.now() - manageCacheState.listAt < MANAGE_CACHE_MS) {
+        return manageCacheState.list;
+    }
+    let list = [];
+    try {
+        list = parseManageList(sh('sudo', ['bash', MANAGE, 'list', '--json'], { maxBuffer: 16 * 1024 * 1024 }));
+    } catch (e) { list = []; }
+    manageCacheState.list = list;
+    manageCacheState.listAt = Date.now();
+    return list;
+}
+
+function manageStatsSync(force) {
+    if (!force && manageCacheState.stats && Date.now() - manageCacheState.statsAt < MANAGE_CACHE_MS) {
+        return manageCacheState.stats;
+    }
+    let stats = [];
+    try {
+        stats = parseManageStats(sh('sudo', ['bash', MANAGE, 'stats', '--json'], { maxBuffer: 16 * 1024 * 1024 }));
+    } catch (e) { stats = []; }
+    manageCacheState.stats = stats;
+    manageCacheState.statsAt = Date.now();
+    return stats;
+}
+
+function manageExecAsync(args) {
+    return new Promise(resolve => {
+        execFile('sudo', ['bash', MANAGE, ...args], {
+            encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 60000
+        }, (error, stdout) => resolve(String(stdout || '')));
+    });
+}
+
+async function manageListAsync(force) {
+    if (!force && manageCacheState.list && Date.now() - manageCacheState.listAt < MANAGE_CACHE_MS) {
+        return manageCacheState.list;
+    }
+    const list = parseManageList(await manageExecAsync(['list', '--json']));
+    manageCacheState.list = list;
+    manageCacheState.listAt = Date.now();
+    return list;
+}
+
+async function manageStatsAsync(force) {
+    if (!force && manageCacheState.stats && Date.now() - manageCacheState.statsAt < MANAGE_CACHE_MS) {
+        return manageCacheState.stats;
+    }
+    const stats = parseManageStats(await manageExecAsync(['stats', '--json']));
+    manageCacheState.stats = stats;
+    manageCacheState.statsAt = Date.now();
+    return stats;
+}
+
 function findClientByName(name) {
     const n = String(name || '');
     const c = (Array.isArray(lastClientsSnapshot) ? lastClientsSnapshot : []).find(x => x && x.name === n);
     if (c && c.ip) return c;
-    let item = null;
-    try {
-        const list = JSON.parse(sh('sudo', ['bash', MANAGE, 'list', '--json'], { maxBuffer: 16 * 1024 * 1024 }));
-        item = (Array.isArray(list) ? list : []).find(x => x && x.name === n) || null;
-    } catch (e) { item = null; }
+    const list = manageListSync();
+    const item = (Array.isArray(list) ? list : []).find(x => x && x.name === n) || null;
     if (!item) {
         // Выключенный клиент убран с интерфейса, но его профиль и IP
         // сохранены — остальные настройки должны продолжать работать.
@@ -11822,15 +11909,8 @@ function findClientByName(name) {
         } catch (e) { /* ignore */ }
         return null;
     }
-    try {
-        const s = sh('sudo', ['bash', MANAGE, 'stats', '--json'], { maxBuffer: 16 * 1024 * 1024 });
-        const i = s.indexOf('[');
-        if (i !== -1) {
-            const arr = JSON.parse(s.substring(i));
-            const st = (Array.isArray(arr) ? arr : []).find(x => x && x.name === n);
-            if (st) return { ...item, ...st, ip: item.ip || st.ip || '' };
-        }
-    } catch (e) { /* ignore */ }
+    const st = manageStatsSync().find(x => x && x.name === n);
+    if (st) return { ...item, ...st, ip: item.ip || st.ip || '' };
     return item;
 }
 
@@ -12250,46 +12330,33 @@ app.post('/api/limit', checkAuth, (req, res) => {
 // ---------------------------------------------------------------------------
 // Статистика клиентов (для таблицы на дашборде)
 // ---------------------------------------------------------------------------
-app.get('/api/stats', checkAuth, (req, res) => {
+app.get('/api/stats', checkAuth, async (req, res) => {
     if (DEMO_MODE) {
         const now = Math.floor(Date.now() / 1000);
         return res.json(attachClientSpeeds(demoClients.map(c => ({ ...c, latest_handshake: c.last_handshake || now - 60 }))));
     }
-    execFile('sudo', ['bash', MANAGE, 'stats', '--json'], { maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => {
-        try {
-            const s = String(stdout || '');
-            const i = s.indexOf('[');
-            let data = null;
-            if (i !== -1) {
-                try { data = JSON.parse(s.substring(i)); } catch (e) { data = null; }
+    try {
+        let data = await manageStatsAsync();
+        if (!Array.isArray(data) || !data.length) data = await manageListAsync(true);
+        data = data.map(client => {
+            let sc = client.status_code;
+            if (!sc) {
+                const st = String(client.status || '').toLowerCase();
+                if (st.includes('актив') && !st.includes('неактив') && !st.includes('нет актив')) sc = 'active';
+                else if (st.includes('недавно')) sc = 'recent';
+                else sc = 'inactive';
             }
-            // Скрипт может не отдать JSON (например, когда нет активных сессий).
-            // Тогда показываем хотя бы список клиентов, чтобы дашборд не падал с 500.
-            if (!Array.isArray(data)) {
-                try {
-                    data = JSON.parse(sh('sudo', ['bash', MANAGE, 'list', '--json'], { maxBuffer: 16 * 1024 * 1024 }));
-                } catch (e) { data = []; }
-            }
-            data = data.map(client => {
-                let sc = client.status_code;
-                if (!sc) {
-                    const st = String(client.status || '').toLowerCase();
-                    if (st.includes('активен') && !st.includes('неактивен') && !st.includes('не активен')) sc = 'active';
-                    else if (st.includes('недавно')) sc = 'recent';
-                    else sc = 'inactive';
-                }
-                return { ...client, status_code: sc };
-            });
-            const isolation = readClientIsolation();
-            const withIsolation = attachClientSplit(data).map(c => {
-                const iso = isolation[c.ip];
-                const isoMode = iso === true ? 'isolated' : iso === false ? 'open' : iso && typeof iso === 'object' && iso.mode === 'open-plus' ? 'open-plus' : 'default';
-                const isoPeers = iso && typeof iso === 'object' && Array.isArray(iso.peers) ? iso.peers.filter(p => IPV4_RE.test(String(p))) : [];
-                return { ...c, isolation_mode: isoMode, isolation_peers: isoPeers };
-            });
-            res.json(applyClientDisabled(attachClientSpeeds(withIsolation)));
-        } catch (e) { res.status(500).json({ error: 'Ошибка парсинга' }); }
-    });
+            return { ...client, status_code: sc };
+        });
+        const isolation = readClientIsolation();
+        const withIsolation = attachClientSplit(data).map(c => {
+            const iso = isolation[c.ip];
+            const isoMode = iso === true ? 'isolated' : iso === false ? 'open' : iso && typeof iso === 'object' && iso.mode === 'open-plus' ? 'open-plus' : 'default';
+            const isoPeers = iso && typeof iso === 'object' && Array.isArray(iso.peers) ? iso.peers.filter(p => IPV4_RE.test(String(p))) : [];
+            return { ...c, isolation_mode: isoMode, isolation_peers: isoPeers };
+        });
+        res.json(applyClientDisabled(attachClientSpeeds(withIsolation)));
+    } catch (e) { res.status(500).json({ error: 'Ошибка парсинга' }); }
 });
 
 // ---------------------------------------------------------------------------
