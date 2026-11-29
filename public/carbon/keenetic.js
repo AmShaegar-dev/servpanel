@@ -411,9 +411,10 @@ function keeneticDetailHtml() {
         </div></td>
       </tr>`; }).join('') || '<tr><td colspan="10">Туннели не найдены</td></tr>'}</tbody></table></div>
       <div class="keenetic-table-note">Стрелки меняют приоритет: верхний туннель — основной, ниже — резерв 1, резерв 2 и т.д. Действия применяются через RCI.</div></section>
-      <section class="card keenetic-health-card"><div class="card-top"><div><div class="card-title">Проверка состояния</div><div class="card-sub">HTTPS-запрос с сервера панели · раз в ${r.checkIntervalMin || 5} мин</div></div>${health ? tag(health.ok ? 'в норме' : 'сбой', health.ok ? 'good' : 'bad') : tag('нет данных', 'muted')}</div>
+      <section class="card keenetic-health-card"><div class="card-top"><div><div class="card-title">Проверка состояния</div><div class="card-sub">URL с панели + состояние основного туннеля · раз в ${r.checkIntervalMin || 5} мин</div></div>${health ? tag(health.ok ? 'в норме' : 'сбой', health.ok ? 'good' : 'bad') : tag('нет данных', 'muted')}</div>
         <div class="list">
           <div class="list-row"><b>Цель</b><span class="mono">${escHtml(r.checkUrl || '—')}</span></div>
+          <div class="list-row"><b>Основной туннель</b><span class="mono">${health && health.tunnel ? escHtml(health.tunnel) + ' · ' + escHtml(health.tunnelState || '—') : '—'}</span></div>
           <div class="list-row"><b>Периодичность</b><span class="mono">каждые ${r.checkIntervalMin || 5} мин</span></div>
           <div class="list-row"><b>Последняя проверка</b><span class="mono">${health ? keeneticAgo(health.checkedAt) + (health.latencyMs ? ' · ' + health.latencyMs + ' мс' : '') : '—'}</span></div>
           <div class="list-row"><b>Автопереключение</b><span class="mono">${r.autoFailover ? 'включено' : 'выключено'}</span></div>
@@ -423,7 +424,7 @@ function keeneticDetailHtml() {
           <button class="btn btn-sm" data-carbon-action="keenetic-health-check" data-id="${escHtml(r.id)}">${icon('pulse')}Проверить</button>
           <button class="btn btn-sm" data-carbon-action="keenetic-health-settings" data-id="${escHtml(r.id)}">${icon('sliders')}Настройки</button>
         </div>
-        <div class="keenetic-table-note">Проверка идёт с сервера панели. Укажите URL, доступный только через туннель; автопереключение срабатывает после двух неудачных проверок подряд.</div>
+        <div class="keenetic-table-note">Проверка учитывает и URL, и состояние верхнего туннеля. Если интерфейс основного туннеля упал, автопереключение срабатывает сразу; при недоступном URL — после двух проверок подряд.</div>
       </section>`;
   } else if (tab === 'dns') {
     const dns = d.dns && d.dns.routerId === r.id ? d.dns : null;

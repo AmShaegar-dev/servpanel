@@ -951,12 +951,19 @@ async function carbonClientRename(name) {
       const mode = ['isolated', 'open', 'open-plus'].includes(v.isolation) ? v.isolation : 'default';
       const peers = mode === 'open-plus' && Array.isArray(v.peers) ? v.peers : [];
       if (mode === 'open-plus' && !peers.length) throw new Error('Для «Открытый+» выберите хотя бы одного клиента');
+      // Выключенного клиента на интерфейсе нет. Чтобы применить остальные
+      // настройки, временно возвращаем пир, а в конце выключаем снова.
+      const wasDisabled = !!client.disabled;
+      const wantDisabled = !!v.disabled;
+      if (wasDisabled) {
+        await api('/api/clients/' + encodeURIComponent(name) + '/disabled', { method: 'POST', body: { disabled: false } });
+      }
       const isoRes = await api('/api/clients/' + encodeURIComponent(name) + '/isolation', { method: 'POST', body: { mode, peers } });
       if (v.newName !== name) {
         await api('/api/clients/' + encodeURIComponent(name) + '/rename', { method: 'POST', body: { newName: v.newName } });
       }
-      if (!!v.disabled !== !!client.disabled) {
-        await api('/api/clients/' + encodeURIComponent(v.newName) + '/disabled', { method: 'POST', body: { disabled: !!v.disabled } });
+      if (wantDisabled) {
+        await api('/api/clients/' + encodeURIComponent(v.newName) + '/disabled', { method: 'POST', body: { disabled: true } });
       }
       if (!!v.blockRu !== !!(blockRu && blockRu.enabled)) {
         await api('/api/clients/' + encodeURIComponent(v.newName) + '/rublock', { method: 'POST', body: { enabled: !!v.blockRu } });

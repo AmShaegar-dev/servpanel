@@ -11811,7 +11811,17 @@ function findClientByName(name) {
         const list = JSON.parse(sh('sudo', ['bash', MANAGE, 'list', '--json'], { maxBuffer: 16 * 1024 * 1024 }));
         item = (Array.isArray(list) ? list : []).find(x => x && x.name === n) || null;
     } catch (e) { item = null; }
-    if (!item) return null;
+    if (!item) {
+        // Выключенный клиент убран с интерфейса, но его профиль и IP
+        // сохранены — остальные настройки должны продолжать работать.
+        try {
+            const rec = readClientDisabled()[n];
+            if (rec && IPV4_RE.test(String(rec.ip || ''))) {
+                return { name: n, ip: String(rec.ip), status: 'Выключен', status_code: 'disabled', rx: 0, tx: 0, last_handshake: 0 };
+            }
+        } catch (e) { /* ignore */ }
+        return null;
+    }
     try {
         const s = sh('sudo', ['bash', MANAGE, 'stats', '--json'], { maxBuffer: 16 * 1024 * 1024 });
         const i = s.indexOf('[');
