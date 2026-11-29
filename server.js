@@ -3497,8 +3497,17 @@ function cascadeBackupsWrite(list) {
 // ---------------------------------------------------------------------------
 const CASCADE_BALANCE_FILE = path.join(DATA_DIR, '.cascade_balance.json');
 
+function normalizePingTargets(value) {
+    const raw = Array.isArray(value) ? value.join(',') : String(value || '');
+    const list = raw.split(/[\s,;]+/)
+        .map(s => s.trim())
+        .filter(s => s && /^[A-Za-z0-9._:-]{1,253}$/.test(s));
+    return [...new Set(list)].slice(0, 6);
+}
+
 function cascadeBalanceRead() {
     const j = readJson(CASCADE_BALANCE_FILE, {});
+    const targets = normalizePingTargets(j && j.pingTargets);
     return {
         mode: j && j.mode === 'balance' ? 'balance' : 'classic',
         assignments: j && j.assignments && typeof j.assignments === 'object' ? j.assignments : {},
@@ -3508,6 +3517,8 @@ function cascadeBalanceRead() {
         agents: j && j.agents && typeof j.agents === 'object' ? j.agents : {},
         method: j && j.method === 'bandwidth' ? 'bandwidth' : 'clients',
         intervalHours: Math.max(1, Math.min(168, Number(j && j.intervalHours) || 24)),
+        checkSec: Math.max(10, Math.min(600, Number(j && j.checkSec) || 30)),
+        pingTargets: targets.length ? targets : ['1.1.1.1', '8.8.8.8'],
         capacityCheckedAt: Number(j && j.capacityCheckedAt) || 0,
         moves: j && j.moves && typeof j.moves === 'object' ? j.moves : {},
         lastRebalance: j && j.lastRebalance ? String(j.lastRebalance) : '',
@@ -3518,6 +3529,7 @@ function cascadeBalanceRead() {
 
 function cascadeBalanceWrite(value) {
     const prev = cascadeBalanceRead();
+    const targets = normalizePingTargets(value && value.pingTargets !== undefined ? value.pingTargets : prev.pingTargets);
     const data = {
         mode: value && value.mode === 'balance' ? 'balance' : 'classic',
         assignments: value && value.assignments && typeof value.assignments === 'object' ? value.assignments : {},
@@ -3527,6 +3539,8 @@ function cascadeBalanceWrite(value) {
         agents: value && value.agents && typeof value.agents === 'object' ? value.agents : (prev.agents || {}),
         method: value && value.method === 'bandwidth' ? 'bandwidth' : (value && value.method === 'clients' ? 'clients' : (prev.method || 'clients')),
         intervalHours: Math.max(1, Math.min(168, Number(value && value.intervalHours !== undefined ? value.intervalHours : prev.intervalHours) || 24)),
+        checkSec: Math.max(10, Math.min(600, Number(value && value.checkSec !== undefined ? value.checkSec : prev.checkSec) || 30)),
+        pingTargets: targets.length ? targets : (prev.pingTargets || ['1.1.1.1', '8.8.8.8']),
         capacityCheckedAt: value && value.capacityCheckedAt !== undefined ? Number(value.capacityCheckedAt) || 0 : (prev.capacityCheckedAt || 0),
         moves: value && value.moves && typeof value.moves === 'object' ? value.moves : (prev.moves || {}),
         lastRebalance: value && value.lastRebalance !== undefined ? String(value.lastRebalance || '') : (prev.lastRebalance || ''),
@@ -3576,8 +3590,74 @@ function cascadeExitList() {
     return list;
 }
 
+const cascadeExitProbeCache = new Map();
+
+// Активная проверка выхода: пакет/запрос уходит именно через туннель awgN.
+// Пассивного рукопожатия мало: провайдер может пропускать служебный трафик,
+// но блокировать пользовательский. Проверка идёт в фоне, чтобы не блокировать
+// обработку запросов панели; результат кэшируется.
+function execFileResult(cmd, args, timeout) {
+    return new Promise(resolve => {
+        execFile(cmd, args, { encoding: 'utf8', timeout }, (error, stdout) => {
+            resolve({ ok: !error, out: String(stdout || '') });
+        });
+    });
+}
+
+async function pingViaIface(iface, target) {
+    const r = await execFileResult('ping', ['-c', '1', '-W', '3', '-I', iface, target], 8000);
+    return /\b1 (?:packets )?received\b/i.test(r.out);
+}
+
+function cascadeExitProbe(iface) {
+    const now = Date.now();
+    let st = cascadeExitProbeCache.get(iface);
+    if (!st) {
+        // Первый замер ещё не сделан — не считаем выход упавшим.
+        st = { at: 0, ok: true, fails: 0, busy: false };
+        cascadeExitProbeCache.set(iface, st);
+    }
+    const state = cascadeBalanceRead();
+    const checkMs = Math.max(10, Math.min(600, Number(state.checkSec) || 30)) * 1000;
+    const targets = Array.isArray(state.pingTargets) && state.pingTargets.length
+        ? state.pingTargets
+        : ['1.1.1.1', '8.8.8.8'];
+    if (!st.busy && now - st.at >= checkMs) {
+        st.busy = true;
+        (async () => {
+            let ok = false;
+            for (const target of targets) {
+                if (await pingViaIface(iface, target)) { ok = true; break; }
+            }
+            if (!ok) {
+                const host = targets[0];
+                const r = await execFileResult('curl', [
+                    '-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '6',
+                    '--interface', iface, 'http://' + host + '/'
+                ], 10000);
+                ok = /^[23]\d\d$/.test(r.out.trim());
+            }
+            const cur = cascadeExitProbeCache.get(iface) || st;
+            cur.at = Date.now();
+            cur.fails = ok ? 0 : (Number(cur.fails) || 0) + 1;
+            // Два провала подряд — выход считается заблокированным.
+            cur.ok = cur.fails < 2;
+            cur.busy = false;
+            cascadeExitProbeCache.set(iface, cur);
+        })().catch(() => {
+            const cur = cascadeExitProbeCache.get(iface) || st;
+            cur.at = Date.now();
+            cur.fails = (Number(cur.fails) || 0) + 1;
+            cur.ok = cur.fails < 2;
+            cur.busy = false;
+            cascadeExitProbeCache.set(iface, cur);
+        });
+    }
+    return st;
+}
+
 function cascadeExitHealth(iface) {
-    if (TEST_MODE || NO_SYSTEM()) return { active: false, healthy: false, handshakeAgo: null, traffic: 0 };
+    if (TEST_MODE || NO_SYSTEM()) return { active: false, healthy: false, handshakeAgo: null, traffic: 0, probeOk: false };
     let active = false;
     try { active = isActive('awg-quick@' + iface) === 'active'; } catch (e) { /* ignore */ }
     let handshakeAgo = null;
@@ -3598,11 +3678,17 @@ function cascadeExitHealth(iface) {
             traffic += (parseInt(parts[1], 10) || 0) + (parseInt(parts[2], 10) || 0);
         }
     } catch (e) { /* ignore */ }
+    const handshakeOk = active && handshakeAgo !== null && handshakeAgo < 180;
+    const probe = active ? cascadeExitProbe(iface) : { ok: false, at: 0 };
     return {
         active,
-        healthy: active && handshakeAgo !== null && handshakeAgo < 180,
+        // Выход жив, только если туннель поднят, рукопожатие свежее и через
+        // него реально проходит трафик наружу.
+        healthy: handshakeOk && probe.ok !== false,
         handshakeAgo,
-        traffic
+        traffic,
+        probeOk: probe.ok !== false,
+        probeAt: probe.at || 0
     };
 }
 
@@ -3746,16 +3832,23 @@ function cascadeBalanceStatus(force) {
             active: !!e.active,
             healthy: !!e.healthy,
             handshakeAgo: e.handshakeAgo,
+            probeOk: !!e.probeOk,
+            probeAt: e.probeAt || 0,
             traffic: e.traffic || 0,
             clients: plan.counts[e.id] || 0,
             capacity: Number(state.capacities[e.id]) || 0,
             capacityAt: Number(state.capacityAt[e.id]) || 0,
+            agent: !!(state.agents && state.agents[e.id]),
+            agentUrl: (state.agents && state.agents[e.id] && state.agents[e.id].url) || '',
             mtu: ifaceMtuOf(e.iface)
         })),
         assignments: plan.assignments,
         manual: plan.manual,
         method: state.method || 'clients',
         intervalHours: state.intervalHours || 24,
+        checkSec: state.checkSec || 30,
+        pingTargets: state.pingTargets || ['1.1.1.1', '8.8.8.8'],
+        capacityVia: 'tunnel',
         dailyAt: '00:00 MSK',
         lastDailyRebalance: state.lastDailyRebalance || '',
         updatedAt: state.updatedAt
@@ -5494,10 +5587,15 @@ async function cascadeCapacityTick(force) {
     cascadeCapacityBusy = true;
     let tested = 0;
     try {
-        for (const exit of cascadeExitList()) {
+        const exits = cascadeExitSnapshot(true);
+        for (const exit of exits) {
+            if (!exit.healthy) continue;
             if (!state.agents || !state.agents[exit.id]) continue;
             try {
-                const r = await iperfRunTest({ exitId: exit.id, seconds: 8 });
+                // Ширину канала меряем только внутри туннеля: внешние порты
+                // iperf3/HTTPS не используются, чтобы не зависеть от фильтров
+                // провайдера и не светить сервис наружу.
+                const r = await iperfRunTest({ exitId: exit.id, seconds: 8, transport: 'tunnel' });
                 if (r && r.capacity > 0) tested++;
             } catch (e) { /* один выход не ответил — остальные проверим */ }
         }
@@ -9866,9 +9964,18 @@ app.post('/api/cascade/balance/settings', checkAuth, requireAdmin, (req, res) =>
     const prevMethod = state.method;
     state.method = body.method === 'bandwidth' ? 'bandwidth' : 'clients';
     state.intervalHours = Math.max(1, Math.min(168, Number(body.intervalHours) || 24));
+    if (body.checkSec !== undefined) {
+        state.checkSec = Math.max(10, Math.min(600, Number(body.checkSec) || 30));
+    }
+    if (body.pingTargets !== undefined) {
+        const targets = normalizePingTargets(body.pingTargets);
+        state.pingTargets = targets.length ? targets : ['1.1.1.1', '8.8.8.8'];
+    }
     if (state.method !== prevMethod) state.capacityCheckedAt = 0;
     cascadeBalanceWrite(state);
-    auditLog(req, `Каскад: метод ${state.method}, интервал ${state.intervalHours} ч`);
+    // Новый интервал/адреса проверки применяются сразу, без ожидания кэша.
+    cascadeExitProbeCache.clear();
+    auditLog(req, `Каскад: метод ${state.method}, проверка ${state.checkSec} с (${state.pingTargets.join(', ')}), ширина канала ${state.intervalHours} ч`);
     if (state.method === 'bandwidth' && state.mode === 'balance') {
         setTimeout(() => { cascadeCapacityTick(true).catch(() => {}); }, 3000).unref();
     }

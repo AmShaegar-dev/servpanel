@@ -1497,9 +1497,11 @@ async function carbonCascadeMode(mode) {
 async function carbonBalanceSettings() {
   const method = document.getElementById('carbonBalanceMethod')?.value === 'bandwidth' ? 'bandwidth' : 'clients';
   const intervalHours = Number(document.getElementById('carbonBalanceInterval')?.value) || 24;
-  const d = await api('/api/cascade/balance/settings', { method: 'POST', body: { method, intervalHours } });
+  const checkSec = Number(document.getElementById('carbonBalanceCheckSec')?.value) || 30;
+  const pingTargets = String(document.getElementById('carbonBalancePingTargets')?.value || '').trim();
+  const d = await api('/api/cascade/balance/settings', { method: 'POST', body: { method, intervalHours, checkSec, pingTargets } });
   if (carbon.cascade) carbon.cascade.balance = d;
-  await carbonRefresh('Настройки балансировки сохранены');
+  await carbonRefresh('Настройки проверки сохранены');
 }
 
 async function carbonCascadeExitCapacity(id) {
@@ -1528,11 +1530,11 @@ async function carbonCascadeExitIperf(id) {
       { name: 'panelPass', label: 'Пароль панели', type: 'password' },
       { name: 'seconds', label: 'Секунд', type: 'number', min: 5, max: 20, value: 10 },
       { name: 'preferPort', label: 'Порт iperf3 (необязательно)', type: 'number', min: 1, max: 65535, placeholder: '5201' },
-      { name: 'transport', label: 'Способ', type: 'select', value: 'auto', options: [
+      { name: 'transport', label: 'Способ', type: 'select', value: 'tunnel', options: [
+        { value: 'tunnel', label: 'Только через туннель (рекомендуется)' },
         { value: 'auto', label: 'Авто (iperf3, иначе HTTPS)' },
         { value: 'iperf3', label: 'Только iperf3' },
-        { value: 'https', label: 'Только HTTPS' },
-        { value: 'tunnel', label: 'Только через туннель' }
+        { value: 'https', label: 'Только HTTPS' }
       ] }
     ],
     submitText: 'Проверить',
@@ -1540,7 +1542,7 @@ async function carbonCascadeExitIperf(id) {
       showToast('Запускаю замер…');
       const d = await api('/api/diag/iperf', {
         method: 'POST',
-        body: { exitId: id, panelUrl: v.panelUrl, panelUser: v.panelUser, panelPass: v.panelPass, seconds: Number(v.seconds) || 10, preferPort: Number(v.preferPort) || 0, transport: v.transport || 'auto' }
+        body: { exitId: id, panelUrl: v.panelUrl, panelUser: v.panelUser, panelPass: v.panelPass, seconds: Number(v.seconds) || 10, preferPort: Number(v.preferPort) || 0, transport: v.transport || 'tunnel' }
       });
       await carbonRefresh('Канал ' + (d.capacity || 0) + ' Мбит/с' + (d.via === 'https' ? ' (по HTTPS)' : ''));
     }
