@@ -2550,15 +2550,14 @@ app.get('/api/traffic/distribution', checkAuth, (req, res) => {
         let exitTotals = [];
         if (balanceMode) {
             splitTotals = readSplitCounters();
-            const byMark = {};
-            cascadeExitList().forEach(e => { byMark[cascadeExitMark(e.index)] = e; });
-            const byId = {};
-            for (const [mark, map] of Object.entries(splitTotals.marks || {})) {
-                const exit = byMark[mark];
-                if (!exit) continue;
-                byId[exit.id] = (byId[exit.id] || 0) + Object.values(map).reduce((a, b) => a + b, 0);
-            }
-            exitTotals = cascadeExitList().map(e => ({ id: e.id, name: e.name, iface: e.iface, bytes: byId[e.id] || 0 }));
+            // Объём по выходам берём из счётчиков самих интерфейсов awgN:
+            // они не сбрасываются при пересоздании правил и совпадают с
+            // карточками выходов. Раньше счётчики mangle масштабировались на
+            // весь трафик клиентов — из-за этого значения прыгали на гигабайты.
+            const exitSnap = cascadeExitSnapshot(false);
+            exitTotals = exitSnap.map(e => ({
+                id: e.id, name: e.name, iface: e.iface, bytes: Number(e.traffic) || 0
+            }));
             splitCascade = exitTotals.reduce((a, e) => a + e.bytes, 0);
             splitDirect = Object.values(splitTotals.ru).reduce((a, b) => a + b, 0);
             splitTotal = splitCascade + splitDirect;
@@ -2569,33 +2568,26 @@ app.get('/api/traffic/distribution', checkAuth, (req, res) => {
             splitTotal = splitCascade + splitDirect;
         }
         if (mangle.total > 0) {
-            const k = clientTotal > 0 ? clientTotal / mangle.total : 1;
-            tunnel = Math.round(mangle.tunnel * k);
-            direct = Math.round(mangle.direct * k);
-            const blockedScaled = Math.round(blockedRaw * k);
-            blocked = Math.min(blockedScaled, Math.max(0, clientTotal - tunnel - direct));
+            tunnel = mangle.tunnel;
+            direct = mangle.direct;
+            blocked = blockedRaw;
             source = 'mangle';
         } else if (splitTotal > 0) {
-            const k = clientTotal > 0 ? clientTotal / splitTotal : 1;
-            tunnel = Math.round(splitCascade * k);
-            direct = Math.round(splitDirect * k);
-            exitTotals = exitTotals.map(e => ({ ...e, bytes: Math.round(e.bytes * k) }));
-            const blockedScaled = Math.round(blockedRaw * k);
-            blocked = Math.min(blockedScaled, Math.max(0, clientTotal - tunnel - direct));
+            tunnel = splitCascade;
+            direct = splitDirect;
+            blocked = blockedRaw;
             source = 'split';
             lastTrafficSplit = { total: clientTotal, tunnel, direct, blocked, exits: exitTotals };
             saveTrafficSplitCache();
         } else if (lastTrafficSplit && lastTrafficSplit.total > 0 &&
             !(balanceMode && !(Array.isArray(lastTrafficSplit.exits) && lastTrafficSplit.exits.length))) {
-            // Счётчики пересозданы вместе с правилами. Не показываем ложные 100% EU,
-            // а масштабируем последние известные доли на текущий трафик.
-            const prevTotal = lastTrafficSplit.total;
-            const k = clientTotal > 0 ? clientTotal / prevTotal : 1;
-            tunnel = Math.round(lastTrafficSplit.tunnel * k);
-            direct = Math.round(lastTrafficSplit.direct * k);
-            blocked = Math.round(lastTrafficSplit.blocked * k);
+            // Счётчики пересозданы вместе с правилами: показываем последние
+            // известные значения как есть, без масштабирования на lifetime-трафик.
+            tunnel = Number(lastTrafficSplit.tunnel) || 0;
+            direct = Number(lastTrafficSplit.direct) || 0;
+            blocked = Number(lastTrafficSplit.blocked) || 0;
             if (balanceMode && Array.isArray(lastTrafficSplit.exits)) {
-                exitTotals = lastTrafficSplit.exits.map(e => ({ ...e, bytes: Math.round((Number(e.bytes) || 0) * k) }));
+                exitTotals = lastTrafficSplit.exits.map(e => ({ ...e, bytes: Number(e.bytes) || 0 }));
             }
             source = 'cached';
         } else {
@@ -2604,21 +2596,13 @@ app.get('/api/traffic/distribution', checkAuth, (req, res) => {
             blocked = 0;
             source = 'unavailable';
         }
-        const sum = tunnel + direct + blocked;
-        // Если локальных клиентов нет (RU-релей каскада 2), clientTotal=0,
-        // но mangle/awg1 уже содержат реальный трафик — не обнуляем его.
-        if (clientTotal > 0 && sum > clientTotal && sum > 0) {
-            tunnel = Math.round(tunnel * clientTotal / sum);
-            direct = Math.round(direct * clientTotal / sum);
-            blocked = Math.max(0, clientTotal - tunnel - direct);
-        }
+        // Раньше здесь значения подгонялись под clientTotal. Это давало
+        // «гигабайты в секунду» и скачки при сбросе счётчиков правил;
+        // теперь показываем реальные счётчики интерфейсов и mangle.
         const total = tunnel + direct + blocked;
-        if (exitTotals.length) {
+        if (exitTotals.length && source === 'cached') {
             const sumExits = exitTotals.reduce((a, e) => a + e.bytes, 0);
-            if (sumExits > 0 && tunnel > 0 && sumExits !== tunnel) {
-                exitTotals = exitTotals.map(e => ({ ...e, bytes: Math.round(e.bytes * tunnel / sumExits) }));
-            }
-            if (source === 'cached' && sumExits === 0) exitTotals = [];
+            if (sumExits === 0) exitTotals = [];
         }
         if (source === 'mangle' && total > 0) {
             lastTrafficSplit = { tunnel, direct, blocked, total, at: Date.now() };
