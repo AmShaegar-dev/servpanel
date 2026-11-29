@@ -3072,7 +3072,8 @@ document.addEventListener('click', async event => {
     else if (action === 'keenetic-dns-reload') { keeneticState().dns = null; keeneticDnsLoad(keeneticState().selected); }
     else if (action === 'keenetic-dns-add-list') keeneticDnsListForm('');
     else if (action === 'keenetic-dns-edit-list') keeneticDnsListForm(btn.dataset.name);
-  else if (action === 'keenetic-dns-servers') keeneticDnsServersForm();
+  else if (action === 'keenetic-dns-add-server') keeneticDnsServerForm();
+  else if (action === 'keenetic-dns-del-server') await keeneticDnsDeleteServer(btn.dataset.type, btn.dataset.address, btn.dataset.interface);
     else if (action === 'keenetic-dns-delete-list') await keeneticDnsDeleteList(btn.dataset.name, btn.dataset.description);
     else if (action === 'keenetic-dns-add-rule') keeneticDnsRuleForm('');
     else if (action === 'keenetic-dns-toggle-rule') await keeneticDnsToggleRule(btn.dataset.index, btn.dataset.enabled !== '1');

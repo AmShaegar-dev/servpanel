@@ -433,7 +433,18 @@ function keeneticDetailHtml() {
       const groups = dns.groups || [];
       const routes = dns.routes || [];
       const servers = Array.isArray(dns.servers) ? dns.servers : [];
-      const serversCard = `<section class="card table-card" style="margin-bottom:14px"><div class="card-top"><div><div class="card-title">DNS-серверы роутера</div><div class="card-sub">Через эти серверы роутер разрешает имена для домашней сети</div></div><div class="page-actions">${tag(servers.length ? String(servers.length) : 'нет', 'muted')}<button class="btn btn-sm" data-carbon-action="keenetic-dns-servers">${icon('edit')}Изменить</button></div></div><div class="list-row"><b>Серверы</b><span class="mono">${servers.length ? escHtml(servers.join(', ')) : 'не заданы (используются от провайдера)'}</span></div></section>`;
+      const dnsTypeLabel = t => t === 'doh' ? 'DoH' : t === 'dot' ? 'DoT' : t === 'ipv6' ? 'IPv6' : 'DNS';
+      const ifaceLabel = name => {
+        const i = (dns.interfaces || []).find(x => x.name === name);
+        return i && i.description ? i.description : (name || 'Любой интерфейс');
+      };
+      const serversCard = `<section class="card table-card" style="margin-bottom:14px"><div class="card-top"><div><div class="card-title">DNS-серверы роутера</div><div class="card-sub">DoH/DoT/обычные; порт указывается в адресе</div></div><div class="page-actions">${tag(String(servers.length), 'muted')}<button class="btn btn-sm" data-carbon-action="keenetic-dns-add-server">${icon('plus')}Добавить сервер</button></div></div>
+        <div class="table-scroll"><table class="table keenetic-table keenetic-dns-table"><thead><tr><th>Тип</th><th>Адрес</th><th>Интерфейс</th><th></th></tr></thead><tbody>${servers.map(s => `<tr>
+          <td><span class="status"><span class="dot"></span>${escHtml(dnsTypeLabel(s.type))}</span></td>
+          <td class="mono">${escHtml(s.address)}</td>
+          <td>${escHtml(ifaceLabel(s.interface))}</td>
+          <td><div class="keenetic-row-actions"><button class="row-action" title="Удалить сервер" data-carbon-action="keenetic-dns-del-server" data-type="${escHtml(s.type)}" data-address="${escHtml(s.address)}" data-interface="${escHtml(s.interface || '')}">${icon('trash')}</button></div></td>
+        </tr>`).join('') || '<tr><td colspan="4">Свои DNS-серверы не заданы — используются от провайдера</td></tr>'}</tbody></table></div></section>`;
       body = serversCard + `<div class="keenetic-dns-toolbar"><span class="keenetic-dns-tool-label">Списки</span><button class="btn btn-sm" data-carbon-action="keenetic-dns-export" data-scope="lists">${icon('download')}Экспорт списков</button><button class="btn btn-sm" data-carbon-action="keenetic-dns-import" data-scope="lists">${icon('upload')}Импорт списков</button><span class="keenetic-dns-tool-label">Правила</span><button class="btn btn-sm" data-carbon-action="keenetic-dns-export" data-scope="rules">${icon('download')}Экспорт правил</button><button class="btn btn-sm" data-carbon-action="keenetic-dns-import" data-scope="rules">${icon('upload')}Импорт правил</button></div><section class="card table-card" style="margin-bottom:14px"><div class="card-top"><div><div class="card-title">Списки доменных имён</div><div class="card-sub">Домены, IP и подсети для правил маршрутизации</div></div><div class="page-actions">${tag(String(groups.length), 'muted')}<button class="btn btn-sm" data-carbon-action="keenetic-dns-add-list">${icon('plus')}Добавить список</button></div></div>
         <div class="table-scroll"><table class="table keenetic-table keenetic-dns-table"><thead><tr><th>Список</th><th>Домены</th><th>IPv4</th><th>IPv6</th><th></th></tr></thead><tbody>${groups.map(g => `<tr>
           <td class="name">${escHtml(g.description)}<div class="keenetic-sub">${escHtml(g.name)}</div></td>
@@ -870,30 +881,58 @@ function keeneticDnsListForm(name) {
   });
 }
 
-function keeneticDnsServersForm() {
+function keeneticDnsServerForm() {
   const d = keeneticState();
   if (!d.selected) return;
   const dns = d.dns && d.dns.routerId === d.selected ? d.dns : null;
-  const current = dns && Array.isArray(dns.servers) ? dns.servers.join(', ') : '';
+  const ifaces = ((dns && dns.interfaces) || []).map(i => ({
+    value: i.name,
+    label: i.description ? i.description + ' — ' + i.name : i.name
+  }));
   showCarbonForm({
-    title: 'DNS-серверы роутера',
-    sub: 'Адреса через запятую или пробел. Применяются на роутере для домашней сети.',
+    title: 'Добавить DNS-сервер',
+    sub: 'Порт указывается в адресе: 1.1.1.1:53, dns.example:853, https://dns.example:8443/dns-query',
     fields: [
-      { name: 'servers', label: 'DNS-серверы', value: current, placeholder: '1.1.1.1, 1.0.0.1' }
+      { name: 'type', label: 'Тип сервера', type: 'select', value: 'plain', options: [
+        { value: 'plain', label: 'DNS (обычный)' },
+        { value: 'dot', label: 'DNS-over-TLS' },
+        { value: 'doh', label: 'DNS-over-HTTPS' },
+        { value: 'ipv6', label: 'DNS IPv6' }
+      ] },
+      { name: 'address', label: 'Адрес / URL', value: '', placeholder: '1.1.1.1 или https://dns.example/dns-query' },
+      { name: 'domain', label: 'Домен (необязательно)', value: '' },
+      { name: 'interface', label: 'Интерфейс', type: 'select', value: '', options: [{ value: '', label: 'Любой интерфейс' }, ...ifaces] }
     ],
-    submitText: 'Сохранить',
+    submitText: 'Добавить',
     onSubmit: async v => {
-      const servers = String(v.servers || '').split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
-      if (!servers.length) throw new Error('Укажите хотя бы один DNS-сервер');
+      const address = String(v.address || '').trim();
+      if (!address) throw new Error('Укажите адрес DNS-сервера');
       await api('/api/keenetic/routers/' + encodeURIComponent(d.selected) + '/dns/servers', {
         method: 'POST',
-        body: { servers }
+        body: { action: 'add', type: v.type, address, domain: v.domain, interface: v.interface }
       });
       keeneticState().dns = null;
       keeneticDnsLoad(d.selected);
-      showToast('DNS-серверы сохранены');
+      showToast('DNS-сервер добавлен');
     }
   });
+}
+
+async function keeneticDnsDeleteServer(type, address, iface) {
+  const d = keeneticState();
+  if (!d.selected) return;
+  if (!confirm('Удалить DNS-сервер ' + address + '?')) return;
+  try {
+    await api('/api/keenetic/routers/' + encodeURIComponent(d.selected) + '/dns/servers', {
+      method: 'POST',
+      body: { action: 'delete', type, address, interface: iface || '' }
+    });
+    keeneticState().dns = null;
+    keeneticDnsLoad(d.selected);
+    showToast('DNS-сервер удалён');
+  } catch (e) {
+    showToast(e.message || 'Не удалось удалить DNS-сервер');
+  }
 }
 
 async function keeneticDnsDeleteList(name, description) {
