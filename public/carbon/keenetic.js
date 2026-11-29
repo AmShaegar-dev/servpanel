@@ -688,24 +688,24 @@ function keeneticAdd() {
   if ((keeneticState().routers || []).length >= 60) throw new Error('Максимум 60 роутеров Keenetic');
   showCarbonForm({
     title: 'Добавить роутер Keenetic',
-    sub: 'Для роутера за NAT используйте KeenDNS-домен и HTTPS:443. Панель проверит связь и определит модель/прошивку.',
+    sub: 'RCI (веб-интерфейс роутера) по умолчанию — HTTPS:443; SSH — 22. Для роутера за NAT используйте KeenDNS-домен. Панель проверит связь и определит модель/прошивку.',
     fields: [
       { name: 'name', label: 'Имя', placeholder: 'Name' },
       { name: 'host', label: 'Адрес / IP / домен', placeholder: '192.168.1.1 или name.crazedns.ru' },
-      { name: 'port', label: 'SSH-порт', type: 'number', value: 443, min: 1, max: 65535 },
+      { name: 'port', label: 'SSH-порт', type: 'number', value: 22, min: 1, max: 65535 },
       { name: 'user', label: 'Пользователь', value: 'admin' },
       { name: 'password', label: 'Пароль', type: 'password', placeholder: 'Пароль администратора' },
       { name: 'transport', label: 'Транспорт', type: 'select', value: 'auto', options: keeneticTransportOptions() },
       { name: 'profile', label: 'Профиль KeeneticOS', type: 'select', value: 'auto', options: keeneticProfileOptions() },
       { name: 'rciScheme', label: 'RCI-схема', type: 'select', value: 'auto', options: [{ value: 'auto', label: 'Авто' }, { value: 'http', label: 'HTTP' }, { value: 'https', label: 'HTTPS' }] },
-      { name: 'rciPort', label: 'RCI-порт (0 — авто)', type: 'number', value: 0, min: 0, max: 65535 }
+      { name: 'rciPort', label: 'RCI-порт', type: 'number', value: 443, min: 0, max: 65535 }
     ],
     submitText: 'Добавить и проверить',
     onSubmit: async v => {
       const body = {
-        name: v.name, host: v.host, port: Number(v.port) || 443, user: v.user || 'admin',
+        name: v.name, host: v.host, port: Number(v.port) || 22, user: v.user || 'admin',
         password: v.password, transport: v.transport, profile: v.profile,
-        rciScheme: v.rciScheme, rciPort: Number(v.rciPort) || 0
+        rciScheme: v.rciScheme, rciPort: Number(v.rciPort) || 443
       };
       const d = await api('/api/keenetic/routers', { method: 'POST', body });
       const id = d.router && d.router.id;
@@ -726,19 +726,19 @@ function keeneticEdit(id) {
     fields: [
       { name: 'name', label: 'Имя', value: r.name },
       { name: 'host', label: 'Адрес / IP / домен', value: r.host },
-      { name: 'port', label: 'SSH-порт', type: 'number', value: r.port, min: 1, max: 65535 },
+      { name: 'port', label: 'SSH-порт', type: 'number', value: r.port || 22, min: 1, max: 65535 },
       { name: 'user', label: 'Пользователь', value: r.user },
       { name: 'password', label: 'Новый пароль', type: 'password', placeholder: 'Не менять' },
       { name: 'transport', label: 'Транспорт', type: 'select', value: r.transport || 'auto', options: keeneticTransportOptions() },
       { name: 'profile', label: 'Профиль KeeneticOS', type: 'select', value: r.profile || 'auto', options: keeneticProfileOptions() },
       { name: 'rciScheme', label: 'RCI-схема', type: 'select', value: r.rciScheme || 'auto', options: [{ value: 'auto', label: 'Авто' }, { value: 'http', label: 'HTTP' }, { value: 'https', label: 'HTTPS' }] },
-      { name: 'rciPort', label: 'RCI-порт (0 — авто)', type: 'number', value: r.rciPort || 0, min: 0, max: 65535 }
+      { name: 'rciPort', label: 'RCI-порт', type: 'number', value: r.rciPort || 443, min: 0, max: 65535 }
     ],
     submitText: 'Сохранить',
     onSubmit: async v => {
       const body = {
-        name: v.name, host: v.host, port: Number(v.port) || 443, user: v.user || 'admin',
-        transport: v.transport, profile: v.profile, rciScheme: v.rciScheme, rciPort: Number(v.rciPort) || 0
+        name: v.name, host: v.host, port: Number(v.port) || 22, user: v.user || 'admin',
+        transport: v.transport, profile: v.profile, rciScheme: v.rciScheme, rciPort: Number(v.rciPort) || 443
       };
       if (v.password) body.password = v.password;
       await api('/api/keenetic/routers/' + encodeURIComponent(id), { method: 'PUT', body });
