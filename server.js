@@ -2073,6 +2073,51 @@ function loadTrafficHistory() {
     } catch (e) { /* файла нет или он битый — начинаем с чистого листа */ }
 }
 
+// «Сброс статистики трафика»: запоминаем текущие счётчики как базу и
+// показываем всё относительно неё. Сами счётчики WireGuard/интерфейсов
+// не трогаем — иначе пришлось бы рвать туннели.
+const TRAFFIC_STATS_FILE = path.join(DATA_DIR, '.traffic_stats.json');
+
+function readTrafficStats() {
+    try {
+        const j = JSON.parse(readTextSafe(TRAFFIC_STATS_FILE) || '{}');
+        return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+    } catch (e) { return {}; }
+}
+
+function writeTrafficStats(value) {
+    try { writeJson(TRAFFIC_STATS_FILE, value || {}, 0o600); } catch (e) { /* ignore */ }
+}
+
+function subtractTrafficBase(value, base) {
+    const v = Number(value) || 0;
+    const b = Number(base) || 0;
+    if (!b) return v;
+    // Счётчик сбросился (рестарт интерфейса или пересоздание клиента) —
+    // старую базу не применяем, показываем новые значения.
+    if (v < b) return v;
+    return v - b;
+}
+
+function ifaceTrafficBase(iface) {
+    const ifaces = readTrafficStats().ifaces || {};
+    return Number((ifaces[String(iface || '')] || {}).total) || 0;
+}
+
+function applyTrafficBaselineToClients(list) {
+    const base = readTrafficStats().clients || {};
+    if (!Object.keys(base).length) return list;
+    return (Array.isArray(list) ? list : []).map(c => {
+        const b = base[c && c.name];
+        if (!b) return c;
+        const rx = subtractTrafficBase(c.rx, b.rx);
+        const tx = subtractTrafficBase(c.tx, b.tx);
+        const out = { ...c, rx, tx };
+        if (c.total_octets !== undefined) out.total_octets = rx + tx;
+        return out;
+    });
+}
+
 if (DEMO_MODE) {
     const now = Date.now();
     const g = historyEnsure('global');
@@ -2504,19 +2549,23 @@ function readRuBlockBytes() {
 
 app.get('/api/traffic/distribution', checkAuth, (req, res) => {
     try {
-        const clients = Array.isArray(lastClientsSnapshot) ? lastClientsSnapshot : [];
+        const statsBase = readTrafficStats();
+        const clients = applyTrafficBaselineToClients(Array.isArray(lastClientsSnapshot) ? lastClientsSnapshot : []);
         const clientTotal = clients.reduce((a, c) => a + (Number(c.rx) || 0) + (Number(c.tx) || 0), 0);
         const tunnelIface = readIfaceBytes('awg1') || readIfaceBytes('amn1');
         const clientIface = readIfaceBytes('awg0') || readIfaceBytes('amn0');
-        const tunnelRaw = tunnelIface ? tunnelIface.rx + tunnelIface.tx : 0;
-        const blockedRaw = readRuBlockBytes();
+        const tunnelBase = ifaceTrafficBase('awg1') || ifaceTrafficBase('amn1');
+        const clientIfaceBase = ifaceTrafficBase('awg0') || ifaceTrafficBase('amn0');
+        const tunnelRaw = subtractTrafficBase(tunnelIface ? tunnelIface.rx + tunnelIface.tx : 0, tunnelBase);
+        const blockedRaw = subtractTrafficBase(readRuBlockBytes(), statsBase.blocked);
         let role = 'ru';
         try {
             const cd = cascadeDetails();
             if (cd && cd.mode === 'exit') role = 'eu';
         } catch (e) { /* ignore */ }
         if (role === 'eu') {
-            const passed = clientIface ? clientIface.total : (tunnelIface ? tunnelIface.total : 0);
+            const passedRaw = clientIface ? clientIface.total : (tunnelIface ? tunnelIface.total : 0);
+            const passed = subtractTrafficBase(passedRaw, clientIface ? clientIfaceBase : tunnelBase);
             const blocked = blockedRaw;
             const total = passed + blocked;
             const payload = {
@@ -2544,7 +2593,13 @@ app.get('/api/traffic/distribution', checkAuth, (req, res) => {
             return res.json(payload);
         }
         const balanceMode = cascadeBalanceEnabled();
-        const mangle = balanceMode ? { direct: 0, tunnel: 0, total: 0 } : readMangleSplit();
+        const mangleRaw = balanceMode ? { direct: 0, tunnel: 0, total: 0 } : readMangleSplit();
+        const mangleBase = statsBase.mangle || {};
+        const mangle = {
+            tunnel: subtractTrafficBase(mangleRaw.tunnel, mangleBase.tunnel),
+            direct: subtractTrafficBase(mangleRaw.direct, mangleBase.direct)
+        };
+        mangle.total = mangle.tunnel + mangle.direct;
         let tunnel, direct, blocked, source;
         let splitTotals = null, splitCascade = 0, splitDirect = 0, splitTotal = 0;
         let exitTotals = [];
@@ -2556,15 +2611,16 @@ app.get('/api/traffic/distribution', checkAuth, (req, res) => {
             // весь трафик клиентов — из-за этого значения прыгали на гигабайты.
             const exitSnap = cascadeExitSnapshot(false);
             exitTotals = exitSnap.map(e => ({
-                id: e.id, name: e.name, iface: e.iface, bytes: Number(e.traffic) || 0
+                id: e.id, name: e.name, iface: e.iface,
+                bytes: subtractTrafficBase(e.traffic, ifaceTrafficBase(e.iface))
             }));
             splitCascade = exitTotals.reduce((a, e) => a + e.bytes, 0);
-            splitDirect = Object.values(splitTotals.ru).reduce((a, b) => a + b, 0);
+            splitDirect = subtractTrafficBase(Object.values(splitTotals.ru).reduce((a, b) => a + b, 0), statsBase.splitDirect);
             splitTotal = splitCascade + splitDirect;
         } else if (mangle.total === 0) {
             splitTotals = readSplitCounters();
             splitCascade = Object.values(splitTotals.eu).reduce((a, b) => a + b, 0);
-            splitDirect = Object.values(splitTotals.ru).reduce((a, b) => a + b, 0);
+            splitDirect = subtractTrafficBase(Object.values(splitTotals.ru).reduce((a, b) => a + b, 0), statsBase.splitDirect);
             splitTotal = splitCascade + splitDirect;
         }
         if (mangle.total > 0) {
@@ -2631,6 +2687,45 @@ app.get('/api/traffic/distribution', checkAuth, (req, res) => {
         }
         res.json(payload);
     } catch (e) { res.status(500).json({ error: 'Не удалось получить распределение трафика' }); }
+});
+
+app.post('/api/traffic/reset', checkAuth, requireAdmin, (req, res) => {
+    try {
+        // Текущие счётчики запоминаем как базу: панель будет показывать
+        // трафик с этого момента, не трогая сами интерфейсы и клиентов.
+        const stats = manageStatsSync(true);
+        const clients = {};
+        for (const c of (Array.isArray(stats) ? stats : [])) {
+            if (!c || !c.name) continue;
+            clients[c.name] = { rx: Number(c.rx) || 0, tx: Number(c.tx) || 0 };
+        }
+        const ifaces = {};
+        for (const name of ['awg0', 'awg1', 'awg2', 'amn0', 'amn1']) {
+            const b = readIfaceBytes(name);
+            if (b) ifaces[name] = { total: (Number(b.rx) || 0) + (Number(b.tx) || 0) };
+        }
+        const mangle = readMangleSplit();
+        const split = readSplitCounters();
+        const splitDirect = Object.values(split.ru || {}).reduce((a, b) => a + b, 0);
+        writeTrafficStats({
+            at: Date.now(),
+            clients,
+            ifaces,
+            mangle: { tunnel: Number(mangle.tunnel) || 0, direct: Number(mangle.direct) || 0 },
+            splitDirect,
+            blocked: readRuBlockBytes()
+        });
+        historyData = {};
+        lastHistoryStats = {};
+        lastTrafficSplit = null;
+        try { fs.unlinkSync(TRAFFIC_SPLIT_FILE); } catch (e) { /* файла нет */ }
+        saveTrafficHistory();
+        invalidateClientState();
+        auditLog(req, 'Статистика трафика сброшена');
+        res.json({ success: true, at: Date.now(), clients: Object.keys(clients).length, ifaces: Object.keys(ifaces).length });
+    } catch (e) {
+        res.status(500).json({ error: 'Не удалось сбросить статистику: ' + (e.message || e) });
+    }
 });
 
 app.get('/api/history', checkAuth, (req, res) => {
@@ -3828,7 +3923,7 @@ function cascadeBalanceStatus(force) {
             handshakeAgo: e.handshakeAgo,
             probeOk: !!e.probeOk,
             probeAt: e.probeAt || 0,
-            traffic: e.traffic || 0,
+            traffic: subtractTrafficBase(e.traffic || 0, ifaceTrafficBase(e.iface)),
             clients: plan.counts[e.id] || 0,
             capacity: Number(state.capacities[e.id]) || 0,
             capacityAt: Number(state.capacityAt[e.id]) || 0,
@@ -11088,7 +11183,7 @@ app.get('/api/clients', checkAuth, async (req, res) => {
                 block_ru: ruBlockMap[c.ip] === true
             };
         });
-        res.json(applyClientDisabled(attachClientSpeeds(attachClientSplit(withLimits))));
+        res.json(applyTrafficBaselineToClients(applyClientDisabled(attachClientSpeeds(attachClientSplit(withLimits)))));
     } catch (e) { res.status(500).json({ error: 'Ошибка чтения клиентов' }); }
 });
 
@@ -12339,7 +12434,7 @@ app.get('/api/stats', checkAuth, async (req, res) => {
             const isoPeers = iso && typeof iso === 'object' && Array.isArray(iso.peers) ? iso.peers.filter(p => IPV4_RE.test(String(p))) : [];
             return { ...c, isolation_mode: isoMode, isolation_peers: isoPeers };
         });
-        res.json(applyClientDisabled(attachClientSpeeds(withIsolation)));
+        res.json(applyTrafficBaselineToClients(applyClientDisabled(attachClientSpeeds(withIsolation))));
     } catch (e) { res.status(500).json({ error: 'Ошибка парсинга' }); }
 });
 

@@ -2362,6 +2362,16 @@ async function carbonFail2ban() {
   });
 }
 
+async function carbonTrafficReset() {
+  if (!confirm('Сбросить статистику трафика? График, счётчики клиентов и распределение начнутся с нуля. Туннели, клиенты и маршруты не изменятся.')) return;
+  try {
+    await api('/api/traffic/reset', { method: 'POST', body: {} });
+    await carbonRefresh('Статистика трафика сброшена');
+  } catch (e) {
+    showToast(e.message || 'Не удалось сбросить статистику');
+  }
+}
+
 async function carbonDiagCheck() {
   const services = carbon.services || [];
   const active = services.filter(s => s.state === 'active').length;
@@ -3101,6 +3111,7 @@ document.addEventListener('click', async event => {
     else if (action === 'fail2ban-refresh') await carbonFail2banRefresh();
     else if (action === 'fail2ban-unban') await carbonFail2banUnban(name);
     else if (action === 'diag-check') await carbonDiagCheck();
+    else if (action === 'traffic-reset') await carbonTrafficReset();
     else if (action === 'diag-tc') await carbonDiagTc();
     else if (action === 'diag-wan') await carbonDiagWan();
     else if (action === 'chart-range') await carbonChartRange(btn.dataset.range || '1h');

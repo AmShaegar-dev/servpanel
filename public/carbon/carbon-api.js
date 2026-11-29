@@ -1031,7 +1031,7 @@ function realDashboard() {
   return `
     <div class="overview">
       <div class="server-id"><span class="dot"></span><div><div class="server-name">Servpanel · ${escHtml(s.country || 'сервер')}</div><div class="server-meta">${escHtml(s.ip || 'IP —')} · build ${escHtml(carbon.update ? carbon.update.version : '—')}</div></div></div>
-      <div class="overview-actions"><div class="live"><span class="dot"></span><span id="liveUpdated">API подключён</span></div><button class="btn" data-carbon-action="diag-check">${icon('pulse')}Проверить всё</button><button class="btn" data-api-action="refresh">${icon('refresh')}Обновить</button><button class="btn btn-primary" data-action="open-client-modal">${icon('plus')}Добавить клиента</button></div>
+      <div class="overview-actions"><div class="live"><span class="dot"></span><span id="liveUpdated">API подключён</span></div><button class="btn" data-carbon-action="diag-check">${icon('pulse')}Проверить всё</button><button class="btn" data-carbon-action="traffic-reset">${icon('trash')}Сбросить статистику</button><button class="btn" data-api-action="refresh">${icon('refresh')}Обновить</button><button class="btn btn-primary" data-action="open-client-modal">${icon('plus')}Добавить клиента</button></div>
     </div>
     <div class="grid">
       ${kpi('Исходящий', `<span id="liveTx">${fmtBytes(tx)}</span>`, 'TX всего', 'upload', '')}
