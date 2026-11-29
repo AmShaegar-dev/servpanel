@@ -750,7 +750,7 @@ function realClientRows() {
       ? `<div class="donut-note" style="font-size:9px;margin-top:4px">${limitBits.join(' · ')}${c.quota_blocked ? ' · <span class="tag bad">лимит</span>' : ''}</div>`
       : '';
     const cascade = Number(c.split_cascade) || 0;
-    const direct = Number(c.split_direct) || 0;
+    let direct = Number(c.split_direct) || 0;
     const splitExits = c.split_exits && typeof c.split_exits === 'object' ? c.split_exits : {};
     const exitLabels = c.split_exit_labels && typeof c.split_exit_labels === 'object' ? c.split_exit_labels : {};
     const exitColors = ['#5b8cff', '#8b5cf6', '#2dd4a7', '#f5b84b', '#ff6b6b', '#4dd0e1'];
@@ -760,8 +760,14 @@ function realClientRows() {
       if (value > 0) splitParts.push({ id, label: exitLabels[id] || ('EU-' + (i + 1)), value, color: exitColors[i % exitColors.length] });
     });
     if (!splitParts.length && cascade > 0) splitParts.push({ id: 'cascade', label: isEu ? 'Через RU' : 'EU', value: cascade, color: exitColors[0] });
-    const splitTotal = splitParts.reduce((a, p) => a + p.value, 0) + direct;
-    const hasSplit = splitTotal > 0;
+    let splitTotal = splitParts.reduce((a, p) => a + p.value, 0) + direct;
+    let hasSplit = splitTotal > 0;
+    // На EU-выходе каскада v1 пиры ru_host — транспортные: разбивку
+    // «RU / напрямую» считает RU-вход, а здесь весь их трафик выходит напрямую.
+    if (!hasSplit && isEu) {
+      const total = clientTrafficValue(c);
+      if (total > 0) { direct = total; splitTotal = total; hasSplit = true; }
+    }
     const directPct = hasSplit ? direct / splitTotal * 100 : 0;
     const directLabel = isEu ? 'Напрямую' : 'RU';
     const cascadeLabel = isEu ? 'Через RU' : 'EU';
@@ -770,8 +776,12 @@ function realClientRows() {
       : 'Нет данных по клиенту';
     const segments = splitParts.map(p => `<span style="width:${(p.value / splitTotal * 100).toFixed(1)}%;background:${p.color}"></span>`).join('')
       + (direct > 0 ? `<span style="width:${directPct.toFixed(1)}%;background:var(--accent)"></span>` : '');
+    const shareText = [
+      splitParts.map(p => p.label).join(' / '),
+      direct > 0 ? directLabel + ' ' + pctText(directPct) : ''
+    ].filter(Boolean).join(' · ');
     const splitCell = hasSplit
-      ? `<div class="split-bar" title="${escHtml(title)}">${segments}</div><span class="share-pct">${escHtml(splitParts.map(p => p.label).join(' / ') || cascadeLabel)} · ${escHtml(directLabel)} ${pctText(directPct)}</span>`
+      ? `<div class="split-bar" title="${escHtml(title)}">${segments}</div><span class="share-pct">${escHtml(shareText || cascadeLabel)}</span>`
       : `<div class="split-bar" title="Нет данных"><span style="width:100%;background:var(--surface-3)"></span></div><span class="share-pct">нет данных</span>`;
     const isoMode = c.isolation_mode || 'default';
     const isoPeers = Array.isArray(c.isolation_peers) ? c.isolation_peers : [];
