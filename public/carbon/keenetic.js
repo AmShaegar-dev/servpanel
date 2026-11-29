@@ -406,6 +406,8 @@ function keeneticDetailHtml() {
         <td><div class="keenetic-row-actions">
           ${t.empty ? `<button class="row-action" disabled title="Пустой интерфейс — управление недоступно">${icon('stop')}</button>` : `<button class="row-action" title="${t.up ? 'Выключить туннель' : 'Включить туннель'}" data-carbon-action="keenetic-tunnel-toggle" data-id="${escHtml(r.id)}" data-name="${escHtml(t.name)}" data-up="${t.up ? '1' : '0'}">${icon(t.up ? 'stop' : 'play')}</button>
           <button class="row-action" title="Перезапустить туннель" data-carbon-action="keenetic-tunnel-restart" data-id="${escHtml(r.id)}" data-name="${escHtml(t.name)}">${icon('refresh')}</button>`}
+          <button class="row-action" title="Редактировать описание" data-carbon-action="keenetic-tunnel-edit" data-id="${escHtml(r.id)}" data-name="${escHtml(t.name)}" data-description="${escHtml(t.description || '')}">${icon('edit')}</button>
+          <button class="row-action" title="Удалить туннель" data-carbon-action="keenetic-tunnel-delete" data-id="${escHtml(r.id)}" data-name="${escHtml(t.name)}">${icon('trash')}</button>
         </div></td>
       </tr>`; }).join('') || '<tr><td colspan="10">Туннели не найдены</td></tr>'}</tbody></table></div>
       <div class="keenetic-table-note">Стрелки меняют приоритет: верхний туннель — основной, ниже — резерв 1, резерв 2 и т.д. Действия применяются через RCI.</div></section>
@@ -443,7 +445,7 @@ function keeneticDetailHtml() {
           <td><span class="status"><span class="dot"></span>${escHtml(dnsTypeLabel(s.type))}</span></td>
           <td class="mono">${escHtml(s.address)}</td>
           <td>${escHtml(ifaceLabel(s.interface))}</td>
-          <td><div class="keenetic-row-actions"><button class="row-action" title="Удалить сервер" data-carbon-action="keenetic-dns-del-server" data-type="${escHtml(s.type)}" data-address="${escHtml(s.address)}" data-interface="${escHtml(s.interface || '')}">${icon('trash')}</button></div></td>
+          <td><div class="keenetic-row-actions"><button class="row-action" title="Редактировать сервер" data-carbon-action="keenetic-dns-edit-server" data-type="${escHtml(s.type)}" data-address="${escHtml(s.address)}" data-interface="${escHtml(s.interface || '')}" data-domain="${escHtml(s.domain || '')}">${icon('edit')}</button><button class="row-action" title="Удалить сервер" data-carbon-action="keenetic-dns-del-server" data-type="${escHtml(s.type)}" data-address="${escHtml(s.address)}" data-interface="${escHtml(s.interface || '')}">${icon('trash')}</button></div></td>
         </tr>`).join('') || '<tr><td colspan="4">Свои DNS-серверы не заданы — используются от провайдера</td></tr>'}</tbody></table></div></section>`;
       body = serversCard + `<div class="keenetic-dns-toolbar"><span class="keenetic-dns-tool-label">Списки</span><button class="btn btn-sm" data-carbon-action="keenetic-dns-export" data-scope="lists">${icon('download')}Экспорт списков</button><button class="btn btn-sm" data-carbon-action="keenetic-dns-import" data-scope="lists">${icon('upload')}Импорт списков</button><span class="keenetic-dns-tool-label">Правила</span><button class="btn btn-sm" data-carbon-action="keenetic-dns-export" data-scope="rules">${icon('download')}Экспорт правил</button><button class="btn btn-sm" data-carbon-action="keenetic-dns-import" data-scope="rules">${icon('upload')}Импорт правил</button></div><section class="card table-card" style="margin-bottom:14px"><div class="card-top"><div><div class="card-title">Списки доменных имён</div><div class="card-sub">Домены, IP и подсети для правил маршрутизации</div></div><div class="page-actions">${tag(String(groups.length), 'muted')}<button class="btn btn-sm" data-carbon-action="keenetic-dns-add-list">${icon('plus')}Добавить список</button></div></div>
         <div class="table-scroll"><table class="table keenetic-table keenetic-dns-table"><thead><tr><th>Список</th><th>Домены</th><th>IPv4</th><th>IPv6</th><th></th></tr></thead><tbody>${groups.map(g => `<tr>
@@ -808,6 +810,46 @@ async function keeneticTunnelRestart(id, name) {
   await keeneticTunnelAction(id, name, 'restart');
 }
 
+function keeneticTunnelEdit(id, name, description) {
+  showCarbonForm({
+    title: 'Туннель ' + name,
+    sub: 'Имя интерфейса на Keenetic не меняется — правится описание.',
+    fields: [
+      { name: 'description', label: 'Описание', value: description || '' }
+    ],
+    submitText: 'Сохранить',
+    onSubmit: async v => {
+      const d = keeneticState();
+      const res = await api('/api/keenetic/routers/' + encodeURIComponent(id) + '/tunnels/' + encodeURIComponent(name) + '/edit', {
+        method: 'POST',
+        body: { description: v.description }
+      });
+      d.animate = true;
+      keeneticApplyRouter(res.router);
+      render();
+      showToast('Описание туннеля сохранено');
+    }
+  });
+}
+
+async function keeneticTunnelDelete(id, name) {
+  const d = keeneticState();
+  const r = (d.routers || []).find(x => x.id === id);
+  if (!confirm('Удалить туннель ' + name + ' с роутера «' + (r ? r.name : '') + '»? Интерфейс и его пиры будут удалены.')) return;
+  try {
+    const res = await api('/api/keenetic/routers/' + encodeURIComponent(id) + '/tunnels/' + encodeURIComponent(name) + '/delete', {
+      method: 'POST',
+      body: {}
+    });
+    d.animate = true;
+    keeneticApplyRouter(res.router);
+    render();
+    showToast('Туннель удалён');
+  } catch (e) {
+    showToast(e.message || 'Не удалось удалить туннель');
+  }
+}
+
 function keeneticReadFileBase64(file, onPct) {
   return new Promise((resolve, reject) => {
     const fr = new FileReader();
@@ -881,39 +923,42 @@ function keeneticDnsListForm(name) {
   });
 }
 
-function keeneticDnsServerForm() {
+function keeneticDnsServerForm(edit) {
   const d = keeneticState();
   if (!d.selected) return;
+  const e = edit && edit.address ? edit : null;
   const dns = d.dns && d.dns.routerId === d.selected ? d.dns : null;
   const ifaces = ((dns && dns.interfaces) || []).map(i => ({
     value: i.name,
     label: i.description ? i.description + ' — ' + i.name : i.name
   }));
   showCarbonForm({
-    title: 'Добавить DNS-сервер',
+    title: e ? 'Изменить DNS-сервер' : 'Добавить DNS-сервер',
     sub: 'Порт указывается в адресе: 1.1.1.1:53, dns.example:853, https://dns.example:8443/dns-query',
     fields: [
-      { name: 'type', label: 'Тип сервера', type: 'select', value: 'plain', options: [
+      { name: 'type', label: 'Тип сервера', type: 'select', value: e ? e.type : 'plain', options: [
         { value: 'plain', label: 'DNS (обычный)' },
         { value: 'dot', label: 'DNS-over-TLS' },
         { value: 'doh', label: 'DNS-over-HTTPS' },
         { value: 'ipv6', label: 'DNS IPv6' }
       ] },
-      { name: 'address', label: 'Адрес / URL', value: '', placeholder: '1.1.1.1 или https://dns.example/dns-query' },
-      { name: 'domain', label: 'Домен (необязательно)', value: '' },
-      { name: 'interface', label: 'Интерфейс', type: 'select', value: '', options: [{ value: '', label: 'Любой интерфейс' }, ...ifaces] }
+      { name: 'address', label: 'Адрес / URL', value: e ? e.address : '', placeholder: '1.1.1.1 или https://dns.example/dns-query' },
+      { name: 'domain', label: 'Домен (необязательно)', value: e ? (e.domain || '') : '' },
+      { name: 'interface', label: 'Интерфейс', type: 'select', value: e ? (e.interface || '') : '', options: [{ value: '', label: 'Любой интерфейс' }, ...ifaces] }
     ],
-    submitText: 'Добавить',
+    submitText: e ? 'Сохранить' : 'Добавить',
     onSubmit: async v => {
       const address = String(v.address || '').trim();
       if (!address) throw new Error('Укажите адрес DNS-сервера');
+      const body = { action: e ? 'update' : 'add', type: v.type, address, domain: v.domain, interface: v.interface };
+      if (e) body.old = { type: e.type, address: e.address, interface: e.interface || '', domain: e.domain || '' };
       await api('/api/keenetic/routers/' + encodeURIComponent(d.selected) + '/dns/servers', {
         method: 'POST',
-        body: { action: 'add', type: v.type, address, domain: v.domain, interface: v.interface }
+        body
       });
       keeneticState().dns = null;
       keeneticDnsLoad(d.selected);
-      showToast('DNS-сервер добавлен');
+      showToast(e ? 'DNS-сервер изменён' : 'DNS-сервер добавлен');
     }
   });
 }
