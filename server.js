@@ -7104,11 +7104,6 @@ function relocateCascadePeer(peer) {
         const updated = replacePeerAllowedIp(serverConf, oldIp, newIp + '/32');
         if (updated === serverConf) return peer;
         writeRootFile(confPath, updated, '0600');
-        // Менеджер клиентов берёт пул из awgsetup_cfg.init. Держим его в
-        // согласии с фактическим адресом awg0, иначе следующий клиент снова
-        // получит 172.16.17.x.
-        const ownAddr = (serverConf.match(/^\s*Address\s*=\s*([0-9.]+\/\d{1,2})/m) || [])[1];
-        if (ownAddr) syncAwgSetupSubnet(ownAddr);
         try {
             sh('sudo', ['bash', '-c',
                 'awg-quick strip awg0 > /tmp/awg0.stripped && awg syncconf awg0 /tmp/awg0.stripped; rm -f /tmp/awg0.stripped']);
@@ -7124,56 +7119,14 @@ function relocateCascadePeer(peer) {
     return peer;
 }
 
-// Установщик AmneziaWG хранит подсеть клиентов в awgsetup_cfg.init, а менеджер
-// выдаёт адреса именно из неё. После переноса каскада awg0 живёт в
-// 10.9.9.1/24, а файл может остаться с 172.16.17.1/24 — новые клиенты тогда
-// получают адреса, которых нет на интерфейсе.
-function syncAwgSetupSubnet(address) {
-    const addr = String(address || '').trim();
-    if (!/^[0-9]{1,3}(\.[0-9]{1,3}){3}\/\d{1,2}$/.test(addr)) return false;
-    const file = '/root/awg/awgsetup_cfg.init';
-    const text = readTextSafe(file);
-    if (!text) return false;
-    const re = /^[ \t]*(export[ \t]+)?AWG_TUNNEL_SUBNET=.*$/m;
-    if (!re.test(text)) return false;
-    const next = text.replace(re, 'AWG_TUNNEL_SUBNET="' + addr + '"');
-    if (next === text) return false;
-    writeRootFile(file, next, '0600');
-    return true;
-}
-
 function createPeerClient(name) {
     const out = _createPeerClientRaw(name);
-    // Любой клиент каскада (ru_host, ru_host_2, ...) — транспортный пир.
-    // Адрес из клиентского пула (172.16.17.x) на входе отбрасывается как
-    // martian, поэтому переносим такие пиры в служебную подсеть 10.9.9.0/24.
-    if (out && out.conf) {
+    if (out && out.conf && /^ru_host$/i.test(out.name)) {
         const moved = relocateCascadePeer(out);
         try { ensureLocalExitTunnelAddress(); } catch (e) { /* ignore */ }
         return moved;
     }
     return out;
-}
-
-// Чиним уже созданные клиенты каскада: ru_host_2 и следующие могли получить
-// адрес из клиентского пула до исправления. Переносим их в 10.9.9.0/24.
-function migrateCascadePeers() {
-    const confPath = path.join(AWG_CONF_DIR, 'awg0.conf');
-    const text = readTextSafe(confPath);
-    if (!text) return;
-    const blocks = text.split(/^\[Peer\]\s*$/m).slice(1);
-    for (const block of blocks) {
-        const name = (block.match(/^\s*#_Name\s*=\s*(\S+)\s*$/m) || [])[1];
-        if (!name || !/^ru_host/i.test(name)) continue;
-        const confFile = path.join(AWG_DIR, name + '.conf');
-        const conf = readTextSafe(confFile);
-        if (!/\[Interface\]/i.test(conf)) continue;
-        const m = conf.match(/^\s*Address\s*=\s*([0-9.]+)\//m);
-        if (!m || /^10\.9\.9\./.test(m[1])) continue;
-        try {
-            relocateCascadePeer({ name, conf, file: confFile });
-        } catch (e) { /* не ломаем старт панели */ }
-    }
 }
 
 // Адрес выхода внутри туннеля должен отличаться от адреса входа. Если awg0
@@ -19658,11 +19611,6 @@ if (require.main === module) {
         setTimeout(() => {
             try { ensureServerPublicKey({ force: true }); } catch (e) { /* ignore */ }
         }, 8000);
-        // Клиенты каскада должны быть в 10.9.9.0/24: переносим уже созданные,
-        // если они получили адрес из клиентского пула.
-        setTimeout(() => {
-            try { migrateCascadePeers(); } catch (e) { /* ignore */ }
-        }, 12000);
     }
 
     // Старый воркер 3.2.x ждёт панель на 3000, даже если .panel_port уже 2999.

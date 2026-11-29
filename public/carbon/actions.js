@@ -3064,8 +3064,6 @@ document.addEventListener('click', async event => {
     else if (action === 'keenetic-delete') await keeneticDelete(btn.dataset.id);
     else if (action === 'keenetic-tunnel-toggle') await keeneticTunnelToggle(btn.dataset.id, btn.dataset.name, btn.dataset.up === '1', btn);
     else if (action === 'keenetic-tunnel-restart') await keeneticTunnelRestart(btn.dataset.id, btn.dataset.name);
-    else if (action === 'keenetic-tunnel-edit') keeneticTunnelEdit(btn.dataset.id, btn.dataset.name, btn.dataset.description);
-    else if (action === 'keenetic-tunnel-delete') await keeneticTunnelDelete(btn.dataset.id, btn.dataset.name);
     else if (action === 'keenetic-tunnel-up') await keeneticMoveTunnel(btn.dataset.id, btn.dataset.name, -1);
     else if (action === 'keenetic-tunnel-down') await keeneticMoveTunnel(btn.dataset.id, btn.dataset.name, 1);
     else if (action === 'keenetic-health-check') await keeneticHealthCheck(btn.dataset.id);
@@ -3075,7 +3073,6 @@ document.addEventListener('click', async event => {
     else if (action === 'keenetic-dns-add-list') keeneticDnsListForm('');
     else if (action === 'keenetic-dns-edit-list') keeneticDnsListForm(btn.dataset.name);
   else if (action === 'keenetic-dns-add-server') keeneticDnsServerForm();
-  else if (action === 'keenetic-dns-edit-server') keeneticDnsServerForm({ type: btn.dataset.type, address: btn.dataset.address, interface: btn.dataset.interface, domain: btn.dataset.domain });
   else if (action === 'keenetic-dns-del-server') await keeneticDnsDeleteServer(btn.dataset.type, btn.dataset.address, btn.dataset.interface);
     else if (action === 'keenetic-dns-delete-list') await keeneticDnsDeleteList(btn.dataset.name, btn.dataset.description);
     else if (action === 'keenetic-dns-add-rule') keeneticDnsRuleForm('');
