@@ -155,7 +155,7 @@ sudo bash /tmp/servpanel-*/install.sh
 
 ```bash
 cd /tmp
-VER=3.3.160
+VER=3.3.161
 curl -4 -fL --connect-timeout 10 --max-time 180 \
   -o servpanel-${VER}.tar.gz \
   https://github.com/AmShaegar-dev/servpanel/releases/download/v${VER}/servpanel-${VER}.tar.gz
@@ -744,6 +744,8 @@ curl https://panel.example.com:9101/health
 * **Прокси.** MTProto-прокси при балансировке закреплён за первым живым выходом по приоритету (обычно `awg1`); при его падении переезжает на следующий живой и перезапускает `telemt`/`mtproxyl`.
 * **Починка адреса пира.** На EU-панели есть карточка «Починка адреса клиента каскада»: выберите `ru_host`/`ru_host_2` и вставьте `Address` с RU-стороны. Панель меняет только `AllowedIPs` выбранного пира и применяет через `syncconf`, не отключая остальных.
 
+**DNS через EU.** Карточка «DNS через EU» определяет туннельные адреса выходов (`10.9.9.1`, `172.16.61.1`, …), проверяет маршрут и доступность DNS, показывает готовый список upstream для AdGuard Home на RU и по кнопке применяет маршруты `ip route replace <ip>/32 dev awgN src <локальный адрес>` с сохранением через `servpanel-dns-routes.timer`. На EU та же карточка читает `AdGuardHome.yaml`, показывает фактический `dns.port`, `bind_hosts`, подсказку UFW и предупреждает, если plain DNS слушает не 53.
+
 ---
 
 ## 🧩 Обфускация и сайт-Архитектор
@@ -1075,7 +1077,7 @@ Certbot не переписывает конфиг Nginx: панель сама 
 ```bash
 ssh root@IP_СЕРВЕРА
 cd /root
-VER=3.3.160
+VER=3.3.161
 curl -fLO https://github.com/AmShaegar-dev/servpanel/releases/download/v${VER}/servpanel-${VER}.tar.gz
 curl -fLO https://github.com/AmShaegar-dev/servpanel/releases/download/v${VER}/servpanel-${VER}.tar.gz.sha256
 sha256sum -c servpanel-${VER}.tar.gz.sha256
@@ -1084,7 +1086,7 @@ bash /root/servpanel-${VER}/upgrade.sh
 node -p "require('/root/servpanel/package.json').version"
 ```
 
-Должно вывести `3.3.160`. Хеш архива лежит рядом в файле `servpanel-3.3.160.tar.gz.sha256` — `sha256sum -c` проверит его автоматически. Если `curl` не установлен:
+Должно вывести `3.3.161`. Хеш архива лежит рядом в файле `servpanel-3.3.161.tar.gz.sha256` — `sha256sum -c` проверит его автоматически. Если `curl` не установлен:
 `apt update && apt install -y curl`.
 
 Если панель ставилась через git, можно дополнительно проверить локальные изменения:

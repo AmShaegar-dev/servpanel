@@ -3789,6 +3789,194 @@ function cascadeExitSnapshot(force) {
     return exits;
 }
 
+// --- DNS через EU: адреса upstream и проверка пути -------------------------
+const DNS_ROUTES_SCRIPT = '/root/awg/dns-routes.sh';
+const DNS_ROUTES_SERVICE = '/etc/systemd/system/servpanel-dns-routes.service';
+const DNS_ROUTES_TIMER = '/etc/systemd/system/servpanel-dns-routes.timer';
+let lastDnsCascadeCheck = null;
+
+function dnsConfAddress(iface) {
+    const name = String(iface || '');
+    const conf = path.join(AWG_CONF_DIR, name + '.conf');
+    const text = readTextSafe(conf);
+    if (!text) return '';
+    const m = text.match(/^\s*Address\s*=\s*([0-9.]+)\//m);
+    return m ? m[1] : '';
+}
+
+// Адрес EU внутри туннеля. Для основного выхода это служебный 10.9.9.1,
+// для резервных — первый адрес подсети (172.16.61.5 -> 172.16.61.1).
+function dnsPeerAddress(iface, local) {
+    if (iface === 'awg1') return '10.9.9.1';
+    if (!local) return '';
+    const parts = String(local).split('.');
+    if (parts.length !== 4) return '';
+    return parts.slice(0, 3).join('.') + '.1';
+}
+
+function dnsRouteDev(ip) {
+    try {
+        const out = String(shTry('ip', ['route', 'get', ip]) || '');
+        const m = out.match(/\bdev\s+(\S+)/);
+        return m ? m[1] : '';
+    } catch (e) { return ''; }
+}
+
+function dnsResolveVia(ip) {
+    return new Promise((resolve, reject) => {
+        const resolver = new dns.promises.Resolver({ timeout: 3000, tries: 1 });
+        resolver.setServers([ip]);
+        const timer = setTimeout(() => reject(new Error('таймаут DNS')), 4000);
+        resolver.resolve4('example.com').then(
+            a => { clearTimeout(timer); resolve(a); },
+            e => { clearTimeout(timer); reject(e); }
+        );
+    });
+}
+
+function adguardConfigInfo() {
+    const text = readTextSafe('/opt/AdGuardHome/AdGuardHome.yaml');
+    if (!text) return null;
+    const out = { dnsPort: 0, bindHosts: [], upstreams: [] };
+    let inDns = false, inBind = false, inUpstream = false;
+    for (const line of text.split('\n')) {
+        if (/^dns:\s*$/.test(line)) { inDns = true; inBind = false; inUpstream = false; continue; }
+        if (/^\S/.test(line) && !/^dns:/.test(line)) { inDns = false; }
+        if (!inDns) continue;
+        let m;
+        if ((m = line.match(/^\s+port:\s*(\d+)/))) { out.dnsPort = Number(m[1]); continue; }
+        if (/^\s+bind_hosts:\s*$/.test(line)) { inBind = true; inUpstream = false; continue; }
+        if (/^\s+upstream_dns:\s*$/.test(line)) { inUpstream = true; inBind = false; continue; }
+        if (inBind) {
+            if ((m = line.match(/^\s+-\s*(\S+)/))) { out.bindHosts.push(m[1]); continue; }
+            if (/^\s{0,2}\S/.test(line)) inBind = false;
+        }
+        if (inUpstream) {
+            if ((m = line.match(/^\s+-\s*(\S+)/))) { out.upstreams.push(m[1]); continue; }
+            if (/^\s{0,2}\S/.test(line)) inUpstream = false;
+        }
+    }
+    return out;
+}
+
+function dnsCascadeInfo() {
+    if (cascadeRole() === 'eu') {
+        const own = dnsConfAddress('awg0');
+        const text = readTextSafe(path.join(AWG_CONF_DIR, 'awg0.conf'));
+        const peer = (String(text).match(/^\s*AllowedIPs\s*=\s*([0-9.]+)\//m) || [])[1] || '';
+        const ss = String(shTry('ss', ['-lunpH']) || '') + '\n' + String(shTry('ss', ['-ltnpH']) || '');
+        const lines = ss.split('\n').filter(l => /AdGuardHome/.test(l) && /:53\b/.test(l));
+        const listen = [...new Set(lines.map(l => {
+            const m = l.match(/(\S+):53\b/);
+            return m ? m[1] + ':53' : '';
+        }).filter(Boolean))];
+        const adguard = isActive('AdGuardHome') === 'active';
+        const cfg = adguardConfigInfo();
+        const dnsPort = cfg ? cfg.dnsPort : 0;
+        const bindHosts = cfg ? cfg.bindHosts : [];
+        const upstreamActual = own && dnsPort ? own + ':' + dnsPort : '';
+        const upstreamRecommended = own ? own + ':53' : '';
+        let warning = '';
+        if (!adguard) warning = 'AdGuard Home не установлен или не запущен';
+        else if (!dnsPort) warning = 'Не удалось прочитать dns.port из AdGuardHome.yaml';
+        else if (dnsPort !== 53) {
+            warning = `AdGuard слушает plain DNS на порту ${dnsPort}. Для upstream из RU по 53 измените dns.port на 53 и bind_hosts на 127.0.0.1 и ${own || 'туннельный адрес'}, затем перезапустите AdGuardHome.`;
+        } else if (bindHosts.includes('0.0.0.0')) {
+            warning = 'AdGuard слушает 0.0.0.0:53. Чтобы не конфликтовать с systemd-resolved, укажите bind_hosts: 127.0.0.1 и ' + (own || 'туннельный адрес') + '.';
+        } else if (!lines.length) {
+            warning = 'AdGuard не слушает 53 на туннельном адресе — проверьте bind_hosts и перезапустите службу.';
+        }
+        return {
+            role: 'eu',
+            tunnelIp: own,
+            peer,
+            upstream: upstreamRecommended,
+            upstreamActual,
+            dnsPort,
+            bindHosts,
+            adguard,
+            plain53: dnsPort === 53 && lines.length > 0,
+            listen,
+            ufwHint: peer && own
+                ? `ufw allow in on awg0 from ${peer} to any port 53 proto udp`
+                : '',
+            dohUpstreams: (cfg && cfg.upstreams.filter(u => /^https:\/\//i.test(u))).length
+                ? cfg.upstreams.filter(u => /^https:\/\//i.test(u))
+                : ['https://dns.google/dns-query', 'https://cloudflare-dns.com/dns-query'],
+            warning
+        };
+    }
+    const check = (lastDnsCascadeCheck && lastDnsCascadeCheck.exits) || {};
+    const exits = cascadeExitList().map(e => {
+        const local = dnsConfAddress(e.iface);
+        const tunnelIp = local ? dnsPeerAddress(e.iface, local) : '';
+        const active = isActive('awg-quick@' + e.iface) === 'active';
+        const routeDev = tunnelIp ? dnsRouteDev(tunnelIp) : '';
+        const c = check[e.id] || {};
+        return {
+            id: e.id,
+            name: e.name,
+            iface: e.iface,
+            local,
+            tunnelIp,
+            upstream: tunnelIp ? tunnelIp + ':53' : '',
+            active,
+            routeDev,
+            routeOk: !!tunnelIp && routeDev === e.iface,
+            reachable: c.reachable,
+            dnsOk: c.dnsOk,
+            error: c.error || ''
+        };
+    }).filter(e => e.tunnelIp);
+    return {
+        role: 'ru',
+        exits,
+        upstreams: exits.map(e => e.upstream).filter(Boolean),
+        routesActive: isActive('servpanel-dns-routes.timer') === 'active',
+        checkedAt: (lastDnsCascadeCheck && lastDnsCascadeCheck.at) || 0
+    };
+}
+
+function dnsApplyRoutes(exits) {
+    const lines = (Array.isArray(exits) ? exits : [])
+        .filter(e => e && e.tunnelIp && e.local && e.iface)
+        .map(e => `ip route replace ${e.tunnelIp}/32 dev ${e.iface} src ${e.local} 2>/dev/null || true`);
+    if (!lines.length) throw new Error('Нет туннельных адресов для маршрутов');
+    writeRootFile(DNS_ROUTES_SCRIPT, '#!/bin/bash\n' + lines.join('\n') + '\n', '0755');
+    writeRootFile(DNS_ROUTES_SERVICE, [
+        '[Unit]',
+        'Description=Servpanel DNS tunnel routes',
+        'After=network-online.target',
+        'Wants=network-online.target',
+        '',
+        '[Service]',
+        'Type=oneshot',
+        'ExecStart=' + DNS_ROUTES_SCRIPT,
+        'RemainAfterExit=yes',
+        '',
+        '[Install]',
+        'WantedBy=multi-user.target',
+        ''
+    ].join('\n'), '0644');
+    writeRootFile(DNS_ROUTES_TIMER, [
+        '[Unit]',
+        'Description=Keep DNS tunnel routes up to date',
+        '',
+        '[Timer]',
+        'OnBootSec=30s',
+        'OnUnitActiveSec=60s',
+        '',
+        '[Install]',
+        'WantedBy=timers.target',
+        ''
+    ].join('\n'), '0644');
+    try { sh('sudo', ['systemctl', 'daemon-reload']); } catch (e) { /* ignore */ }
+    try { sh('sudo', ['systemctl', 'enable', '--now', 'servpanel-dns-routes.timer']); } catch (e) { /* ignore */ }
+    try { sh('sudo', [DNS_ROUTES_SCRIPT]); } catch (e) { /* ignore */ }
+    try { sh('sudo', ['systemctl', 'restart', 'servpanel-dns-routes.service']); } catch (e) { /* ignore */ }
+    return lines.length;
+}
+
 function cascadeClientIps() {
     if (TEST_MODE || NO_SYSTEM()) return [];
     try {
@@ -6803,6 +6991,68 @@ app.post('/api/tools/dns', checkAuth, (req, res) => {
     } else {
         auditLog(req, 'Перехват DNS выключен');
         res.json({ success: true });
+    }
+});
+// ---------------------------------------------------------------------------
+// DNS через EU: адреса upstream для AdGuard Home и проверка пути
+// ---------------------------------------------------------------------------
+app.get('/api/dns/cascade', checkAuth, (req, res) => {
+    try { res.json(dnsCascadeInfo()); }
+    catch (e) { res.status(500).json({ error: 'Не удалось прочитать DNS-настройки: ' + (e.message || e) }); }
+});
+
+app.post('/api/dns/cascade/check', checkAuth, requireAdmin, async (req, res) => {
+    try {
+        const info = dnsCascadeInfo();
+        if (info.role !== 'ru') return res.json(info);
+        for (const e of info.exits) {
+            e.reachable = await pingViaIface(e.iface, e.tunnelIp);
+            e.routeDev = dnsRouteDev(e.tunnelIp);
+            e.routeOk = e.routeDev === e.iface;
+            if (!e.routeOk) {
+                e.dnsOk = false;
+                e.error = 'маршрут идёт через ' + (e.routeDev || '—') + ', а не через ' + e.iface;
+                continue;
+            }
+            try {
+                await dnsResolveVia(e.tunnelIp);
+                e.dnsOk = true;
+                e.error = '';
+            } catch (err) {
+                e.dnsOk = false;
+                const code = String((err && err.code) || '');
+                e.error = code === 'ECONNREFUSED'
+                    ? 'порт 53 закрыт или AdGuard слушает другой порт'
+                    : (code === 'ETIMEOUT' || /timeout/i.test(String((err && err.message) || '')))
+                        ? 'таймаут — AdGuard не отвечает на 53'
+                        : String((err && err.message) || err);
+            }
+        }
+        info.checkedAt = Date.now();
+        lastDnsCascadeCheck = {
+            at: info.checkedAt,
+            exits: Object.fromEntries(info.exits.map(e => [e.id, {
+                reachable: !!e.reachable, dnsOk: !!e.dnsOk, error: e.error || ''
+            }]))
+        };
+        auditLog(req, 'DNS через EU: проверка выходов');
+        res.json(info);
+    } catch (e) {
+        res.status(500).json({ error: 'Не удалось проверить DNS: ' + (e.message || e) });
+    }
+});
+
+app.post('/api/dns/cascade/routes', checkAuth, requireAdmin, (req, res) => {
+    try {
+        const info = dnsCascadeInfo();
+        if (info.role !== 'ru') return res.status(400).json({ error: 'Маршруты DNS настраиваются на RU-входе' });
+        const count = dnsApplyRoutes(info.exits);
+        lastDnsCascadeCheck = null;
+        auditLog(req, `DNS через EU: применены маршруты (${count})`);
+        const updated = dnsCascadeInfo();
+        res.json({ success: true, ...updated });
+    } catch (e) {
+        res.status(500).json({ error: 'Не удалось применить маршруты: ' + (e.message || e) });
     }
 });
 // ---------------------------------------------------------------------------

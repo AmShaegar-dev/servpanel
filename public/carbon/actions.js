@@ -1505,6 +1505,37 @@ async function carbonCascadeMode(mode) {
   await carbonRefresh(balance ? 'Балансировка включена' : 'Обычный каскад включён');
 }
 
+async function carbonDnsCascadeCheck() {
+  try {
+    const d = await api('/api/dns/cascade/check', { method: 'POST', body: {} });
+    carbon.dnsCascade = d;
+    render();
+    showToast('DNS через EU проверен');
+  } catch (e) {
+    showToast(e.message || 'Не удалось проверить DNS');
+  }
+}
+
+async function carbonDnsCascadeRoutes() {
+  try {
+    const d = await api('/api/dns/cascade/routes', { method: 'POST', body: {} });
+    carbon.dnsCascade = d;
+    render();
+    showToast('Маршруты DNS через EU применены');
+  } catch (e) {
+    showToast(e.message || 'Не удалось применить маршруты');
+  }
+}
+
+async function carbonDnsCascadeCopy(text) {
+  try {
+    await navigator.clipboard.writeText(String(text || ''));
+    showToast('Скопировано');
+  } catch (e) {
+    showToast('Не удалось скопировать');
+  }
+}
+
 async function carbonBalanceSettings() {
   const method = document.getElementById('carbonBalanceMethod')?.value === 'bandwidth' ? 'bandwidth' : 'clients';
   const intervalHours = Number(document.getElementById('carbonBalanceInterval')?.value) || 24;
@@ -3058,6 +3089,9 @@ document.addEventListener('click', async event => {
     else if (action === 'cascade2-endpoint-save') await carbonCascade2EndpointSave();
     else if (action === 'cascade2-awg1') await carbonCascade2Awg1();
     else if (action === 'cascade-balance-settings') await carbonBalanceSettings();
+    else if (action === 'dns-cascade-check') await carbonDnsCascadeCheck();
+    else if (action === 'dns-cascade-routes') await carbonDnsCascadeRoutes();
+    else if (action === 'dns-cascade-copy') await carbonDnsCascadeCopy(btn.dataset.text);
     else if (action === 'cascade-exit-capacity') await carbonCascadeExitCapacity(btn.dataset.id);
     else if (action === 'cascade-exit-iperf') await carbonCascadeExitIperf(btn.dataset.id);
     else if (action === 'diag-iperf') await carbonDiagIperf();

@@ -24,6 +24,7 @@ const carbon = {
   distribution: null,
   cascadeInterfaces: null,
   cascadeSchedule: null,
+  dnsCascade: null,
   iptables: null,
   toolsStatus: null,
   fail2ban: null,
@@ -514,6 +515,7 @@ function assignCarbonPath(path, data) {
   else if (p === '/api/ipv6/status') carbon.ipv6 = data;
   else if (p === '/api/iptables') carbon.iptables = data;
   else if (p === '/api/tools/status') carbon.toolsStatus = data;
+  else if (p === '/api/dns/cascade') carbon.dnsCascade = data;
   else if (p === '/api/fail2ban/status') carbon.fail2ban = data;
   else if (p === '/api/warp/status') carbon.warp = data;
   else if (p === '/api/cascade/status') carbon.cascade = data;
@@ -584,7 +586,7 @@ const TAB_DATA = {
   clients: ['/api/clients'],
   install: ['/api/modules'],
   network: ['/api/interfaces', '/api/ufw', '/api/iptables', '/api/awg/config', '/api/ipv6/status'],
-  cascade: ['/api/cascade/status', '/api/cascade/proxy', '/api/cascade/interfaces', '/api/cascade/schedule', '/api/cascade2/status', '/api/cascade2/schedule', '/api/traffic/distribution', '/api/clients', '/api/tools/status'],
+  cascade: ['/api/cascade/status', '/api/cascade/proxy', '/api/cascade/interfaces', '/api/cascade/schedule', '/api/cascade2/status', '/api/cascade2/schedule', '/api/traffic/distribution', '/api/clients', '/api/tools/status', '/api/dns/cascade'],
   obfuscation: ['/api/obf/current', '/api/obf/profiles'],
   services: ['/api/services', '/api/warp/status'],
   domains: ['/api/ssl/status'],
@@ -1273,6 +1275,55 @@ function realCascadeRelay() {
     </div>`;
 }
 
+function dnsEuCard(d) {
+  const ok = !!d.plain53;
+  const snippet = `  port: 53\n  bind_hosts:\n    - 127.0.0.1\n    - ${d.tunnelIp || '10.9.9.1'}`;
+  return `<section class="card" style="grid-column:span 12"><div class="card-top"><div><div class="card-title">DNS для каскада (EU)</div><div class="card-sub">Адрес, который нужно указать в upstream на RU</div></div>${tag(ok ? 'готово' : 'нужна настройка', ok ? 'good' : 'warn')}</div>
+    <div class="list">
+      <div class="list-row"><b>Туннельный адрес</b><span class="mono">${escHtml(d.upstream || '—')}</span></div>
+      <div class="list-row"><b>Фактически слушает</b><span class="mono">${escHtml(d.upstreamActual || '—')}</span></div>
+      <div class="list-row"><b>AdGuard Home</b><span class="mono">${d.adguard ? 'запущен' : 'не запущен'}</span></div>
+      <div class="list-row"><b>Plain DNS порт</b><span class="mono">${d.dnsPort || '—'}${d.dnsPort && d.dnsPort !== 53 ? ' → нужен 53' : ''}</span></div>
+      <div class="list-row"><b>Слушает</b><span class="mono">${escHtml((d.listen || []).join(', ') || '—')}</span></div>
+      <div class="list-row"><b>bind_hosts</b><span class="mono">${escHtml((d.bindHosts || []).join(', ') || '—')}</span></div>
+      <div class="list-row"><b>Ответная сторона RU</b><span class="mono">${escHtml(d.peer || '—')}</span></div>
+    </div>
+    ${d.warning ? `<div class="donut-note" style="color:var(--warn)">${escHtml(d.warning)}</div>` : ''}
+    <div class="donut-note">В существующем блоке <code>dns:</code> файла AdGuardHome.yaml замените <code>port</code> на 53, а <code>bind_hosts</code> — на эти адреса (второй блок <code>dns:</code> не добавляйте):</div>
+    <pre class="code" style="padding:10px;white-space:pre-wrap">${escHtml(snippet)}</pre>
+    <div class="page-actions"><button class="btn btn-sm" data-carbon-action="dns-cascade-copy" data-text="${escHtml(snippet).replace(/\n/g, '&#10;')}">Копировать конфиг</button><button class="btn btn-sm" data-carbon-action="dns-cascade-copy" data-text="${escHtml(d.ufwHint || '')}">Копировать UFW</button></div>
+    <div class="donut-note">UFW: <code>${escHtml(d.ufwHint || '—')}</code></div>
+    <div class="donut-note">Upstream для AdGuard на EU: ${escHtml((d.dohUpstreams || []).join(', ') || '—')}</div>
+  </section>`;
+}
+
+function dnsCascadeCard() {
+  const d = carbon.dnsCascade;
+  if (!d) {
+    return `<section class="card" style="grid-column:span 12"><div class="card-top"><div><div class="card-title">DNS через EU</div><div class="card-sub">Проверка туннельных адресов для AdGuard Home</div></div>${tag('нет данных', 'muted')}</div><div class="donut-note">Обновите вкладку «Каскад».</div></section>`;
+  }
+  if (d.role === 'eu') return dnsEuCard(d);
+  const exits = Array.isArray(d.exits) ? d.exits : [];
+  const rows = exits.map(e => {
+    const route = e.routeOk
+      ? `<span class="status"><span class="dot"></span>${escHtml(e.routeDev)}</span>`
+      : `<span class="status idle"><span class="dot"></span>${escHtml(e.routeDev || 'нет')}</span>`;
+    const dns = e.dnsOk === true
+      ? `<span class="status"><span class="dot"></span>ok</span>`
+      : e.dnsOk === false
+        ? `<span class="status idle" title="${escHtml(e.error || '')}"><span class="dot"></span>таймаут</span>`
+        : '<span class="muted">—</span>';
+    return `<tr><td class="name">${escHtml(e.name)}</td><td class="mono">${escHtml(e.iface)}</td><td class="mono">${escHtml(e.upstream || '—')}</td><td>${route}</td><td>${dns}</td><td><button class="row-action" data-carbon-action="dns-cascade-copy" data-text="${escHtml(e.upstream || '')}" title="Копировать upstream">⧉</button></td></tr>`;
+  }).join('') || '<tr><td colspan="6">Выходы не найдены</td></tr>';
+  const list = (d.upstreams || []).join('\n');
+  return `<section class="card" style="grid-column:span 12"><div class="card-top"><div><div class="card-title">DNS через EU</div><div class="card-sub">Upstream для AdGuard Home на RU — через туннель</div></div><div class="page-actions" style="margin:0"><span class="tag ${d.routesActive ? 'good' : 'warn'}">${d.routesActive ? 'маршруты активны' : 'маршруты не применены'}</span><button class="btn btn-sm" data-carbon-action="dns-cascade-check">Проверить</button><button class="btn btn-sm" data-carbon-action="dns-cascade-routes">Применить маршруты</button></div></div>
+    <div class="table-scroll"><table class="table"><thead><tr><th>Выход</th><th>Интерфейс</th><th>Upstream</th><th>Маршрут</th><th>DNS</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="donut-note">Добавьте в AdGuard Home на RU (Настройки → DNS → Upstream):</div>
+    <pre class="code" style="padding:10px;white-space:pre-wrap">${escHtml(list || '—')}</pre>
+    <div class="page-actions"><button class="btn btn-sm" data-carbon-action="dns-cascade-copy" data-text="${escHtml(list).replace(/\n/g, '&#10;')}">Копировать upstream</button></div>
+  </section>`;
+}
+
 function realCascadeEu(c) {
   const d = carbon.distribution || {};
   const passed = Number(d.passed) || 0;
@@ -1291,6 +1342,7 @@ function realCascadeEu(c) {
       <section class="card" style="grid-column:span 12"><div class="card-top"><div><div class="card-title">Починка адреса клиента каскада</div><div class="card-sub">Если рукопожатие есть, а трафик не идёт</div></div><button class="btn btn-sm" data-carbon-action="cascade-peer-address">${icon('wrench')}Исправить адрес</button></div>
         <div class="list"><div class="list-row"><b>Когда нужно</b><span>Адрес пира на EU разошёлся с адресом на RU — обычно после обновления панели.</span></div><div class="list-row"><b>Где взять адрес</b><span>На RU-панели: «Каскад» → «Изменить awg1» → строка Address, например 172.16.17.2.</span></div><div class="list-row"><b>Что делает кнопка</b><span>Меняет только AllowedIPs выбранного пира и применяет через syncconf — остальные клиенты не отключаются.</span></div></div></section>
       ${geoipCard()}
+      ${dnsCascadeCard()}
     </div>`;
 }
 
@@ -1380,6 +1432,7 @@ function realCascade() {
   return `<div class="page-head"><div><div class="page-title">Каскад RU → EU</div><div class="page-sub">Статус туннеля, резервирование и MTProto через EU.</div></div><div class="page-actions"><button class="btn btn-primary" data-carbon-action="cascade-build">${icon('cascade')}Каскад v1</button>${cascade2Switch(false)}<button class="btn" data-carbon-action="cascade-progress">${icon('pulse')}Прогресс</button><button class="btn" data-carbon-action="cascade-manual">${icon('edit')}Ручная настройка</button><button class="btn" data-carbon-action="cascade-config-edit">${icon('terminal')}Изменить awg1</button><button class="btn" data-carbon-action="cascade-repair">${icon('refresh')}Пересобрать</button><button class="btn" data-carbon-action="cascade-cleanup">${icon('trash')}Удалить каскад</button><button class="btn" data-api-action="refresh">${icon('refresh')}Обновить</button></div></div>
     ${modeCard}
     ${routeCard}
+    ${dnsCascadeCard()}
     <div class="mini-grid" style="margin-top:14px">${mini('Настроен', c.configured ? 'да' : 'нет', 'awg1')}${mini('Активен', c.active ? 'да' : 'нет', 'туннель')}${mini('Endpoint', escHtml(c.endpoint || '—'), 'EU')}${mini('Handshake', c.handshakeAgo == null ? '—' : c.handshakeAgo + ' c', 'назад')}${balanceMode ? mini('Выходы', String(exitCount), exits.filter(e => e.healthy).length + ' активны') : ''}</div>
     <div class="grid"><section class="card" style="grid-column:span 7"><div class="card-top"><div><div class="card-title">Состояние</div><div class="card-sub">/api/cascade/status</div></div>${tag(c.active ? 'активен' : 'не активен', c.active ? 'good' : 'warn')}</div><div class="list"><div class="list-row"><b>Роль</b><span class="mono">${escHtml(c.role || '—')}</span></div><div class="list-row"><b>Интерфейсы</b><span class="mono">${escHtml((c.ifaces || []).join(', ') || '—')}</span></div><div class="list-row"><b>Маршрут</b><span class="mono">${escHtml(c.tableRoute || '—')}</span></div><div class="list-row"><b>ipset</b><span class="mono">${escHtml(String(c.ipsetCount || 0))}</span></div></div></section>
     <section class="card" style="grid-column:span 5"><div class="card-top"><div><div class="card-title">MTProto через EU</div><div class="card-sub">/api/cascade/proxy</div></div>${tag(p.enabled ? 'включено' : 'выключено', p.enabled ? 'good' : 'warn')}</div><div class="list"><div class="list-row"><b>middle_proxy_nat_ip</b><span class="mono">${escHtml(p.middleProxyNatIp || p.natIp || '—')}</span></div><div class="list-row"><b>Пользователи</b><span class="mono">${escHtml((p.users || []).join(', ') || '—')}</span></div></div></section><section class="card" style="grid-column:span 12"><div class="card-top"><div><div class="card-title">Интерфейсы каскада</div><div class="card-sub">${balanceMode ? 'ipset ru → напрямую · MARK 0x2000+ → выходы' : 'ipset ru → напрямую · MARK 0x1 → EU-туннель'}</div></div>${tag(String(selectedIfaces.length), selectedIfaces.length ? 'good' : 'warn')}</div><div class="chips">${ifaceList.map(i => `<label class="chip ${selectedIfaces.includes(i) ? 'on' : ''}" style="cursor:pointer"><input type="checkbox" data-cascade-iface value="${escHtml(i)}" ${selectedIfaces.includes(i) ? 'checked' : ''}> ${escHtml(i)}</label>`).join('') || '<span class="muted">Интерфейсы не найдены</span>'}</div><div class="page-actions" style="margin-top:12px"><button class="btn btn-primary" data-carbon-action="cascade-ifaces-save">${icon('check')}Применить интерфейсы</button><button class="btn" data-api-action="refresh">${icon('refresh')}Обновить</button></div><div class="donut-note">К выбранным интерфейсам применяются правила RU-маршрутизации: RU-направления идут напрямую, остальное — ${balanceMode ? 'в назначенный выход каскада' : 'в EU-туннель'}.</div>${ci.reason && !ifaceList.length ? `<div class="donut-note">${escHtml(ci.reason)}</div>` : ''}</section>${csCard}</div>`;
