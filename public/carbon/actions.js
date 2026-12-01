@@ -1505,6 +1505,26 @@ async function carbonCascadeMode(mode) {
   await carbonRefresh(balance ? 'Балансировка включена' : 'Обычный каскад включён');
 }
 
+async function carbonAdguardDns53() {
+  if (!confirm('Остановить AdGuard Home, перевести plain DNS на порт 53, сделать AdGuard системным резолвером и запустить? Изменения можно откатить.')) return;
+  try {
+    await api('/api/adguard/dns53', { method: 'POST', body: {} });
+    await carbonRefresh('AdGuard переведён на 53');
+  } catch (e) {
+    showToast(e.message || 'Не удалось перевести AdGuard на 53');
+  }
+}
+
+async function carbonAdguardDns53Rollback() {
+  if (!confirm('Откатить изменения: вернуть прежний порт AdGuard, конфиг и системный резолвер?')) return;
+  try {
+    await api('/api/adguard/dns53/rollback', { method: 'POST', body: {} });
+    await carbonRefresh('Изменения откатаны');
+  } catch (e) {
+    showToast(e.message || 'Не удалось откатить изменения');
+  }
+}
+
 async function carbonDnsCascadeCheck() {
   try {
     const d = await api('/api/dns/cascade/check', { method: 'POST', body: {} });
@@ -3092,6 +3112,8 @@ document.addEventListener('click', async event => {
     else if (action === 'dns-cascade-check') await carbonDnsCascadeCheck();
     else if (action === 'dns-cascade-routes') await carbonDnsCascadeRoutes();
     else if (action === 'dns-cascade-copy') await carbonDnsCascadeCopy(btn.dataset.text);
+    else if (action === 'adguard-dns53') await carbonAdguardDns53();
+    else if (action === 'adguard-dns53-rollback') await carbonAdguardDns53Rollback();
     else if (action === 'cascade-exit-capacity') await carbonCascadeExitCapacity(btn.dataset.id);
     else if (action === 'cascade-exit-iperf') await carbonCascadeExitIperf(btn.dataset.id);
     else if (action === 'diag-iperf') await carbonDiagIperf();

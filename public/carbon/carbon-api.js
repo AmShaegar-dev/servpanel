@@ -1291,7 +1291,7 @@ function dnsEuCard(d) {
     ${d.warning ? `<div class="donut-note" style="color:var(--warn)">${escHtml(d.warning)}</div>` : ''}
     <div class="donut-note">В существующем блоке <code>dns:</code> файла AdGuardHome.yaml замените <code>port</code> на 53, а <code>bind_hosts</code> — на эти адреса (второй блок <code>dns:</code> не добавляйте):</div>
     <pre class="code" style="padding:10px;white-space:pre-wrap">${escHtml(snippet)}</pre>
-    <div class="page-actions"><button class="btn btn-sm" data-carbon-action="dns-cascade-copy" data-text="${escHtml(snippet).replace(/\n/g, '&#10;')}">Копировать конфиг</button><button class="btn btn-sm" data-carbon-action="dns-cascade-copy" data-text="${escHtml(d.ufwHint || '')}">Копировать UFW</button></div>
+    <div class="page-actions">${d.fixAvailable && d.fixNeeded ? `<button class="btn btn-sm btn-primary" data-carbon-action="adguard-dns53">Исправить</button>` : ''}${d.rollbackAvailable ? `<button class="btn btn-sm btn-danger" data-carbon-action="adguard-dns53-rollback">Откатить изменения</button>` : ''}<button class="btn btn-sm" data-carbon-action="dns-cascade-copy" data-text="${escHtml(snippet).replace(/\n/g, '&#10;')}">Копировать конфиг</button><button class="btn btn-sm" data-carbon-action="dns-cascade-copy" data-text="${escHtml(d.ufwHint || '')}">Копировать UFW</button></div>
     <div class="donut-note">UFW: <code>${escHtml(d.ufwHint || '—')}</code></div>
     <div class="donut-note">Upstream для AdGuard на EU: ${escHtml((d.dohUpstreams || []).join(', ') || '—')}</div>
   </section>`;

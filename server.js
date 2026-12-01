@@ -3903,6 +3903,9 @@ function dnsCascadeInfo() {
             dohUpstreams: (cfg && cfg.upstreams.filter(u => /^https:\/\//i.test(u))).length
                 ? cfg.upstreams.filter(u => /^https:\/\//i.test(u))
                 : ['https://dns.google/dns-query', 'https://cloudflare-dns.com/dns-query'],
+            fixAvailable: fs.existsSync('/opt/AdGuardHome/AdGuardHome'),
+            fixNeeded: dnsPort !== 53 || !bindHosts.includes(own) || !bindHosts.includes('127.0.0.1'),
+            rollbackAvailable: !!adguardFixState(),
             warning
         };
     }
@@ -3975,6 +3978,156 @@ function dnsApplyRoutes(exits) {
     try { sh('sudo', [DNS_ROUTES_SCRIPT]); } catch (e) { /* ignore */ }
     try { sh('sudo', ['systemctl', 'restart', 'servpanel-dns-routes.service']); } catch (e) { /* ignore */ }
     return lines.length;
+}
+
+const ADGUARD_YAML = '/opt/AdGuardHome/AdGuardHome.yaml';
+const ADGUARD53_DIR = '/root/awg/adguard53-backup';
+const ADGUARD53_STATE = path.join(ADGUARD53_DIR, 'state.json');
+
+function adguardFixState() {
+    try { return JSON.parse(fs.readFileSync(ADGUARD53_STATE, 'utf8')); } catch (e) { return null; }
+}
+
+function adguardEditDns53(text, bindHosts) {
+    const lines = String(text).split('\n');
+    const start = lines.findIndex(l => /^dns:\s*$/.test(l));
+    if (start < 0) throw new Error('В AdGuardHome.yaml нет блока dns:');
+    let end = lines.length;
+    for (let i = start + 1; i < lines.length; i++) {
+        if (/^\S/.test(lines[i]) && !/^\s*#/.test(lines[i])) { end = i; break; }
+    }
+    const block = lines.slice(start + 1, end);
+    let portIdx = block.findIndex(l => /^\s{2}port:\s*\d+/.test(l));
+    if (portIdx < 0) block.unshift('  port: 53');
+    else block[portIdx] = '  port: 53';
+    let bindIdx = block.findIndex(l => /^\s{2}bind_hosts:\s*$/.test(l));
+    const newBind = ['  bind_hosts:'].concat(bindHosts.map(h => '    - ' + h));
+    if (bindIdx < 0) {
+        const pi = block.findIndex(l => /^\s{2}port:\s*53/.test(l));
+        block.splice(pi + 1, 0, ...newBind);
+    } else {
+        let j = bindIdx + 1;
+        while (j < block.length && /^\s{4}-\s*/.test(block[j])) j++;
+        block.splice(bindIdx, j - bindIdx, ...newBind);
+    }
+    return lines.slice(0, start + 1).concat(block, lines.slice(end)).join('\n');
+}
+
+function setResolvedDns(text, dns) {
+    const lines = String(text || '').split('\n');
+    let sec = lines.findIndex(l => /^\[Resolve\]\s*$/.test(l));
+    if (sec < 0) {
+        lines.push('', '[Resolve]', 'DNS=' + dns);
+        return lines.join('\n');
+    }
+    let end = lines.length;
+    for (let i = sec + 1; i < lines.length; i++) {
+        if (/^\[/.test(lines[i])) { end = i; break; }
+    }
+    let dnsIdx = -1;
+    for (let i = sec + 1; i < end; i++) {
+        if (/^\s*#?\s*DNS\s*=/.test(lines[i])) { dnsIdx = i; break; }
+    }
+    if (dnsIdx >= 0) lines[dnsIdx] = 'DNS=' + dns;
+    else lines.splice(sec + 1, 0, 'DNS=' + dns);
+    return lines.join('\n');
+}
+
+function adguardApply53() {
+    const yaml = readTextSafe(ADGUARD_YAML);
+    if (!yaml) throw new Error('AdGuardHome.yaml не найден');
+    if (!fs.existsSync('/opt/AdGuardHome/AdGuardHome')) throw new Error('AdGuard Home не установлен');
+    const own = dnsConfAddress('awg0');
+    if (!own) throw new Error('Не найден туннельный адрес awg0');
+    // Порт 53 может быть занят только systemd-resolved на loopback или самим AdGuard.
+    const ss = String(shTry('ss', ['-lunpH']) || '') + '\n' + String(shTry('ss', ['-ltnpH']) || '');
+    const busy = ss.split('\n').filter(l => /:53\b/.test(l) && !/systemd-resolve/.test(l) && !/AdGuardHome/.test(l));
+    if (busy.length) throw new Error('Порт 53 уже занят: ' + busy[0].trim());
+
+    const cfg = adguardConfigInfo() || {};
+    const oldPort = Number(cfg.dnsPort) || 0;
+    const oldBind = Array.isArray(cfg.bindHosts) ? cfg.bindHosts : [];
+    const bindHosts = ['127.0.0.1', own];
+
+    // Резервные копии.
+    fs.mkdirSync(ADGUARD53_DIR, { recursive: true, mode: 0o700 });
+    fs.copyFileSync(ADGUARD_YAML, path.join(ADGUARD53_DIR, 'AdGuardHome.yaml'));
+    let resolv = { content: '', symlink: '' };
+    try {
+        const st = fs.lstatSync('/etc/resolv.conf');
+        if (st.isSymbolicLink()) resolv.symlink = fs.readlinkSync('/etc/resolv.conf');
+        else resolv.content = fs.readFileSync('/etc/resolv.conf', 'utf8');
+    } catch (e) { /* ignore */ }
+    const resolvedPath = '/etc/systemd/resolved.conf';
+    const resolvedActive = isActive('systemd-resolved') === 'active';
+    let resolvedContent = '';
+    try { resolvedContent = fs.readFileSync(resolvedPath, 'utf8'); } catch (e) { resolvedContent = ''; }
+    const state = {
+        at: Date.now(),
+        oldPort,
+        oldBind,
+        bindHosts,
+        own,
+        resolv,
+        resolved: { active: resolvedActive, content: resolvedContent }
+    };
+    fs.writeFileSync(ADGUARD53_STATE, JSON.stringify(state, null, 2), { mode: 0o600 });
+
+    try {
+        sh('sudo', ['systemctl', 'stop', 'AdGuardHome']);
+        sh('sleep', ['1']);
+        writeRootFile(ADGUARD_YAML, adguardEditDns53(yaml, bindHosts), '0600');
+        try { fs.unlinkSync('/etc/resolv.conf'); } catch (e) { /* ignore */ }
+        writeRootFile('/etc/resolv.conf', 'nameserver 127.0.0.1\noptions edns0\n', '0644');
+        if (resolvedActive) {
+            writeRootFile(resolvedPath, setResolvedDns(resolvedContent, '127.0.0.1'), '0644');
+            sh('sudo', ['systemctl', 'restart', 'systemd-resolved']);
+            sh('sleep', ['1']);
+        }
+        sh('sudo', ['systemctl', 'start', 'AdGuardHome']);
+        let on53 = false;
+        for (let i = 0; i < 15; i++) {
+            sh('sleep', ['1']);
+            const ss2 = String(shTry('ss', ['-lunpH']) || '') + '\n' + String(shTry('ss', ['-ltnpH']) || '');
+            on53 = ss2.split('\n').some(l => /AdGuardHome/.test(l) && /:53\b/.test(l));
+            if (on53) break;
+        }
+        if (isActive('AdGuardHome') !== 'active' || !on53) {
+            throw new Error('AdGuardHome не поднялся на порту 53');
+        }
+        return { success: true, port: 53, bindHosts, resolver: '127.0.0.1' };
+    } catch (e) {
+        try { adguardRollback53(); } catch (e2) { /* ignore */ }
+        throw e;
+    }
+}
+
+function adguardRollback53() {
+    const state = adguardFixState();
+    if (!state) throw new Error('Нет сохранённых изменений для отката');
+    const backupYaml = path.join(ADGUARD53_DIR, 'AdGuardHome.yaml');
+    if (!fs.existsSync(backupYaml)) throw new Error('Резервная копия AdGuardHome.yaml не найдена');
+    try { sh('sudo', ['systemctl', 'stop', 'AdGuardHome']); } catch (e) { /* ignore */ }
+    sh('sleep', ['1']);
+    fs.copyFileSync(backupYaml, ADGUARD_YAML);
+    try { fs.chmodSync(ADGUARD_YAML, 0o600); } catch (e) { /* ignore */ }
+    try { fs.unlinkSync('/etc/resolv.conf'); } catch (e) { /* ignore */ }
+    if (state.resolv && state.resolv.symlink) {
+        try { fs.symlinkSync(state.resolv.symlink, '/etc/resolv.conf'); } catch (e) { /* ignore */ }
+    } else {
+        writeRootFile('/etc/resolv.conf', (state.resolv && state.resolv.content) || 'nameserver 1.1.1.1\n', '0644');
+    }
+    if (state.resolved && state.resolved.content !== undefined) {
+        try { writeRootFile('/etc/systemd/resolved.conf', state.resolved.content, '0644'); } catch (e) { /* ignore */ }
+        if (state.resolved.active) {
+            try { sh('sudo', ['systemctl', 'restart', 'systemd-resolved']); } catch (e) { /* ignore */ }
+            sh('sleep', ['1']);
+        }
+    }
+    try { sh('sudo', ['systemctl', 'start', 'AdGuardHome']); } catch (e) { /* ignore */ }
+    sh('sleep', ['1']);
+    try { fs.rmSync(ADGUARD53_DIR, { recursive: true, force: true }); } catch (e) { /* ignore */ }
+    return { success: true, restoredPort: state.oldPort || 0, restoredBind: state.oldBind || [] };
 }
 
 function cascadeClientIps() {
@@ -7055,6 +7208,26 @@ app.post('/api/dns/cascade/routes', checkAuth, requireAdmin, (req, res) => {
         res.status(500).json({ error: 'Не удалось применить маршруты: ' + (e.message || e) });
     }
 });
+app.post('/api/adguard/dns53', checkAuth, requireAdmin, (req, res) => {
+    try {
+        const result = adguardApply53();
+        auditLog(req, `AdGuard: plain DNS переведён на 53 (bind ${result.bindHosts.join(', ')})`);
+        res.json({ success: true, ...result });
+    } catch (e) {
+        res.status(500).json({ error: 'Не удалось перевести AdGuard на 53: ' + (e.message || e) });
+    }
+});
+
+app.post('/api/adguard/dns53/rollback', checkAuth, requireAdmin, (req, res) => {
+    try {
+        const result = adguardRollback53();
+        auditLog(req, 'AdGuard: изменения порта 53 откатены');
+        res.json({ success: true, ...result });
+    } catch (e) {
+        res.status(500).json({ error: 'Не удалось откатить изменения: ' + (e.message || e) });
+    }
+});
+
 // ---------------------------------------------------------------------------
 // Каскад: генерация скрипта маршрутизации (по CASCADE.md от bivlked)
 // ---------------------------------------------------------------------------
