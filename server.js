@@ -4026,6 +4026,31 @@ function xrayDnsPatch() {
     return { changed: true, content: JSON.stringify(cfg, null, 2) + '\n' };
 }
 
+// WARP-выход должен резолвить домен сам и отдавать WARP уже IP.
+// Если отдать hostname (socks "AsIs"), WARP резолвит его через свой DNS и
+// для части Google-доменов возвращает адрес, с которым TLS не проходит.
+// Поэтому warp = freedom (свой DNS) + dialerProxy на локальный SOCKS WARP.
+function xrayWarpOutboundPatch() {
+    const text = readTextSafe(XRAY_CONFIG);
+    if (!text) return null;
+    let cfg;
+    try { cfg = JSON.parse(text); } catch (e) { return null; }
+    const outs = Array.isArray(cfg.outbounds) ? cfg.outbounds : [];
+    const idx = outs.findIndex(o => o && o.tag === 'warp');
+    if (idx < 0) return { changed: false };
+    if (outs[idx].protocol === 'freedom') return { changed: false };
+    const socks = outs[idx];
+    const port = socks && socks.settings && Array.isArray(socks.settings.servers) && socks.settings.servers[0]
+        ? socks.settings.servers[0].port : 40000;
+    const rawTag = 'warp-raw';
+    outs.splice(idx, 1,
+        { tag: rawTag, protocol: 'socks', settings: { servers: [{ address: '127.0.0.1', port }] } },
+        { tag: 'warp', protocol: 'freedom', settings: { domainStrategy: 'UseIPv4' }, streamSettings: { sockopt: { dialerProxy: rawTag } } }
+    );
+    cfg.outbounds = outs;
+    return { changed: true, content: JSON.stringify(cfg, null, 2) + '\n' };
+}
+
 function setResolvedDns(text, dns) {
     const lines = String(text || '').split('\n');
     let sec = lines.findIndex(l => /^\[Resolve\]\s*$/.test(l));
@@ -11060,6 +11085,10 @@ app.get('/api/warp/instructions', checkAuth, (req, res) => {
     "loglevel": "info",
     "access": "/var/log/xray/access.log"
   },
+  "dns": {
+    "servers": ["1.1.1.1", "8.8.8.8"],
+    "queryStrategy": "UseIPv4"
+  },
   "inbounds": [
     {
 ${listenLine}      "port": ${cfg.listenPort},
@@ -11077,7 +11106,7 @@ ${listenLine}      "port": ${cfg.listenPort},
   ],
   "outbounds": [
     {
-      "tag": "warp",
+      "tag": "warp-raw",
       "protocol": "socks",
       "settings": {
         "servers": [
@@ -11086,6 +11115,18 @@ ${listenLine}      "port": ${cfg.listenPort},
             "port": ${cfg.socksPort}
           }
         ]
+      }
+    },
+    {
+      "tag": "warp",
+      "protocol": "freedom",
+      "settings": {
+        "domainStrategy": "UseIPv4"
+      },
+      "streamSettings": {
+        "sockopt": {
+          "dialerProxy": "warp-raw"
+        }
       }
     },
     {
@@ -11106,6 +11147,10 @@ ${listenLine}      "port": ${cfg.listenPort},
     "loglevel": "info",
     "access": "/var/log/xray/access.log"
   },
+  "dns": {
+    "servers": ["1.1.1.1", "8.8.8.8"],
+    "queryStrategy": "UseIPv4"
+  },
   "inbounds": [
     {
 ${listenLine}      "port": ${cfg.listenPort},
@@ -11123,7 +11168,7 @@ ${listenLine}      "port": ${cfg.listenPort},
   ],
   "outbounds": [
     {
-      "tag": "warp",
+      "tag": "warp-raw",
       "protocol": "socks",
       "settings": {
         "servers": [
@@ -11132,6 +11177,18 @@ ${listenLine}      "port": ${cfg.listenPort},
             "port": ${cfg.socksPort}
           }
         ]
+      }
+    },
+    {
+      "tag": "warp",
+      "protocol": "freedom",
+      "settings": {
+        "domainStrategy": "UseIPv4"
+      },
+      "streamSettings": {
+        "sockopt": {
+          "dialerProxy": "warp-raw"
+        }
       }
     },
     {
@@ -11299,6 +11356,16 @@ app.post('/api/warp/power', checkAuth, requireAdmin, (req, res) => {
             if (xp && xp.changed) {
                 try {
                     writeRootFile(XRAY_CONFIG, xp.content, '0640');
+                    sh('sudo', ['chown', 'root:xray', XRAY_CONFIG]);
+                } catch (e) { /* ignore */ }
+            }
+            // Старые конфиги держали warp как SOCKS-выход с hostname: WARP
+            // резолвил Google сам и TLS не проходил. Переводим на freedom
+            // с собственным DNS + dialerProxy.
+            const wp = xrayWarpOutboundPatch();
+            if (wp && wp.changed) {
+                try {
+                    writeRootFile(XRAY_CONFIG, wp.content, '0640');
                     sh('sudo', ['chown', 'root:xray', XRAY_CONFIG]);
                 } catch (e) { /* ignore */ }
             }

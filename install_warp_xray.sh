@@ -225,6 +225,10 @@ cat > "$CONFIG" << EOF
     "loglevel": "info",
     "access": "/var/log/xray/access.log"
   },
+  "dns": {
+    "servers": ["1.1.1.1", "8.8.8.8"],
+    "queryStrategy": "UseIPv4"
+  },
   "inbounds": [
     {
 ${LISTEN_LINE}
@@ -243,7 +247,7 @@ ${LISTEN_LINE}
   ],
   "outbounds": [
     {
-      "tag": "warp",
+      "tag": "warp-raw",
       "protocol": "socks",
       "settings": {
         "servers": [
@@ -252,6 +256,18 @@ ${LISTEN_LINE}
             "port": ${WARP_SOCKS_PORT}
           }
         ]
+      }
+    },
+    {
+      "tag": "warp",
+      "protocol": "freedom",
+      "settings": {
+        "domainStrategy": "UseIPv4"
+      },
+      "streamSettings": {
+        "sockopt": {
+          "dialerProxy": "warp-raw"
+        }
       }
     },
     {
