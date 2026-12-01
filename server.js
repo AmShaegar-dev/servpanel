@@ -683,7 +683,7 @@ function warpRoutes() {
     const applySelected = selected => {
         const picked = new Set((selected || []).map(String));
         const out = {};
-        for (const s of catalog) out[s.id] = (picked.has(s.id) && s.id !== 'gemini') ? 'warp' : 'direct';
+        for (const s of catalog) out[s.id] = picked.has(s.id) ? 'warp' : 'direct';
         return out;
     };
     try {
@@ -11278,13 +11278,13 @@ curl -s -x socks5h://127.0.0.1:${esc(cfg.socksPort)} https://ipinfo.io/json</pre
 <pre>cp /usr/local/etc/xray/config.json /usr/local/etc/xray/config.json.bak.$(date +%Y%m%d-%H%M%S)
 nano /usr/local/etc/xray/config.json</pre>
 <pre>${esc(v2Config)}</pre>
-<p>Правила: Google/Gemini → <code>direct</code>, AI-сервисы → <code>warp</code>, всё остальное → <code>direct</code>.</p>
+<p>Правила: AI-сервисы и Gemini → <code>warp</code>, всё остальное → <code>direct</code>. Google/Gemini можно пустить <code>direct</code>, только если Google считает IP сервера «своим» регионом — проверяйте кнопкой «Проверить WARP» (регион Google). На большинстве хостеров Google определяет IP как российский, и тогда Gemini без WARP показывает «недоступно в стране».</p>
 <h3>3. Запуск и проверка</h3>
 <pre>/usr/local/bin/xray -test -config /usr/local/etc/xray/config.json
 systemctl restart xray
 systemctl status xray --no-pager
-curl -s "https://www.google.com/search?q=test&amp;hl=en" | grep -o '&lt;html lang="[^"]*"'</pre>
-<p>Ожидаемо: <code>lang="en-FR"</code>. Если <code>en-RU</code> — Google идёт не через <code>direct</code>, проверьте <code>routing.rules</code>.</p>
+curl -s https://www.youtube.com/ | grep -o '"GL":"[A-Z][A-Z]"' | head -n1</pre>
+<p>Это регион, которым Google видит выход. Если <code>"GL":"RU"</code> или <code>"GL":"IR"</code> — Gemini через этот выход работать не будет, нужен WARP или другой IP.</p>
 
 <h2>Правила AdGuard</h2>
 <p>Откройте AdGuard Home → <b>Filters</b> → <b>Custom filtering rules</b> и вставьте правила. Панель их не записывает: так вы можете проверить список и не хранить пароль AdGuard.</p>
@@ -11382,33 +11382,76 @@ app.post('/api/warp/power', checkAuth, requireAdmin, (req, res) => {
     }
 });
 
-app.post('/api/warp/test', checkAuth, requireAdmin, (req, res) => {
+// Проверка выхода WARP: где нас видит Cloudflare/GeoIP и, главное, где нас
+// видит Google. Именно регион Google решает, откроется ли Gemini.
+const GEMINI_BLOCKED = ['RU', 'IR', 'KP', 'CN', 'SY', 'BY', 'CU', 'TM'];
+
+function curlViaProxy(proxy, url, extra, timeoutMs) {
+    return new Promise(resolve => {
+        const args = ['-fsS', '--max-time', String(Math.round((timeoutMs || 25000) / 1000)),
+            '-x', proxy, ...(extra || []), url];
+        execFile('curl', args, { timeout: timeoutMs || 25000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+            resolve({ ok: !err, out: String(stdout || ''), err: String(stderr || (err && err.message) || '') });
+        });
+    });
+}
+
+app.post('/api/warp/test', checkAuth, requireAdmin, async (req, res) => {
     const cfg = warpConfig();
     const body = req.body || {};
     const socksPort = isPort(body.socksPort) ? String(Number(body.socksPort)) : cfg.socksPort;
     if (TEST_MODE || DEMO_MODE) {
-        return res.json({ ok: true, demo: true, ip: '203.0.113.10', org: 'Cloudflare, Inc.', country: 'NL' });
+        return res.json({
+            ok: true, demo: true, ip: '203.0.113.10', org: 'Cloudflare, Inc.',
+            country: 'NL', city: 'Amsterdam', googleCountry: 'NL', mismatch: false,
+            geminiRisk: false, verdict: 'ok', message: 'Google видит регион NL — Gemini доступен (демо).'
+        });
     }
-    execFile('curl', [
-        '-fsS', '--max-time', '15',
-        '-x', `socks5h://127.0.0.1:${socksPort}`,
-        'https://api.ipify.org?format=json'
-    ], { timeout: 25000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
-        if (err) {
-            return res.json({ ok: false, error: String(stderr || err.message || 'WARP не ответил').slice(0, 1000) });
-        }
-        try {
-            const data = JSON.parse(stdout);
-            res.json({
-                ok: true,
-                ip: data.ip || '',
-                org: data.org || '',
-                country: data.country || '',
-                city: data.city || ''
-            });
-        } catch (e) {
-            res.json({ ok: false, error: 'WARP вернул не JSON', raw: String(stdout).slice(0, 1000) });
-        }
+    const proxy = `socks5h://127.0.0.1:${socksPort}`;
+    const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+    const info = await curlViaProxy(proxy, 'https://ipinfo.io/json', [], 25000);
+    if (!info.ok) {
+        return res.json({ ok: false, error: 'WARP не ответил через SOCKS ' + socksPort + ': ' + info.err.slice(0, 500) });
+    }
+    let data = {};
+    try { data = JSON.parse(info.out); } catch (e) {
+        return res.json({ ok: false, error: 'WARP вернул не JSON', raw: info.out.slice(0, 500) });
+    }
+
+    // YouTube отдаёт в HTML регион, который Google считает для нашего IP ("GL").
+    const yt = await curlViaProxy(proxy, 'https://www.youtube.com/', [
+        '-A', ua, '-H', 'Accept-Language: ru-RU,ru;q=0.9'
+    ], 30000);
+    const m = yt.ok ? yt.out.match(/"GL":"([A-Z]{2})"/) : null;
+    const googleCountry = m ? m[1] : '';
+    const country = String(data.country || '').toUpperCase();
+    const mismatch = !!(googleCountry && country && googleCountry !== country);
+    const geminiRisk = GEMINI_BLOCKED.includes(googleCountry) || GEMINI_BLOCKED.includes(country);
+
+    let verdict = 'ok';
+    let message = 'Выход WARP: ' + (country || '?') + (googleCountry ? ', Google считает регион ' + googleCountry : '');
+    if (geminiRisk) {
+        verdict = 'blocked';
+        message = 'Gemini блокируется: Google определяет регион ' + (googleCountry || country) + '. Переподключите WARP или смените выход.';
+    } else if (mismatch) {
+        verdict = 'warn';
+        message = 'GeoIP говорит ' + country + ', а Google — ' + googleCountry + '. Возможны сбои Gemini: ориентируйтесь на регион Google.';
+    } else if (googleCountry) {
+        message += ' — Gemini должен быть доступен.';
+    }
+
+    res.json({
+        ok: true,
+        ip: data.ip || '',
+        org: data.org || '',
+        city: data.city || '',
+        country,
+        googleCountry,
+        mismatch,
+        geminiRisk,
+        verdict,
+        message
     });
 });
 

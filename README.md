@@ -155,7 +155,7 @@ sudo bash /tmp/servpanel-*/install.sh
 
 ```bash
 cd /tmp
-VER=3.3.164
+VER=3.3.165
 curl -4 -fL --connect-timeout 10 --max-time 180 \
   -o servpanel-${VER}.tar.gz \
   https://github.com/AmShaegar-dev/servpanel/releases/download/v${VER}/servpanel-${VER}.tar.gz
@@ -828,7 +828,7 @@ curl https://panel.example.com:9101/health
 * **Если AdGuard Home — системный резолвер этого же сервера**, Xray должен резолвить AI-домены своим DNS (`1.1.1.1`, `8.8.8.8`). Иначе `dnsrewrite` заворачивает домен на IP этого же сервера, и Xray соединяется сам с собой. Панель добавляет Xray DNS-блок при кнопке «Исправить» и при включении WARP/Xray.
 * **WARP-выход резолвит домен сам.** Выход `warp` собран как `freedom` с `domainStrategy: UseIPv4` и `dialerProxy` на локальный SOCKS WARP. Если отдавать hostname прямо в SOCKS, WARP резолвит его своим DNS и для части Google-доменов TLS не проходит: `gemini.google.com` и `www.google.com` висят, а ChatGPT/OpenAI открываются. С версии 3.3.164 и установщик, и кнопка включения WARP сами переводят старый SOCKS-выход на эту схему.
 
-В карточке есть **чек-лист**: WARP установлен, WARP Connected, Xray active, маршрутизация, порт 443, SOCKS5 и выбранные сервисы. Кнопка **«Инструкции»** открывает полную страницу с командами для обоих вариантов, схемой работы, правилами AdGuard, проверкой и откатом.
+В карточке есть **чек-лист**: WARP установлен, WARP Connected, Xray active, маршрутизация, порт 443, SOCKS5 и выбранные сервисы. Кнопка **«Проверить WARP»** показывает выходной IP, GeoIP и **регион, которым видит Google**: Gemini решает по геобазе Google, а она нередко отличается от ipinfo. Если регион Google — `RU`/`IR` или расходится с GeoIP, Gemini скажет «недоступно в стране»; лечится переподключением WARP (меняется выходной IP) или другим выходом. Кнопка **«Инструкции»** открывает полную страницу с командами для обоих вариантов, схемой работы, правилами AdGuard, проверкой и откатом.
 
 Важно:
 
@@ -1079,7 +1079,7 @@ Certbot не переписывает конфиг Nginx: панель сама 
 ```bash
 ssh root@IP_СЕРВЕРА
 cd /root
-VER=3.3.164
+VER=3.3.165
 curl -fLO https://github.com/AmShaegar-dev/servpanel/releases/download/v${VER}/servpanel-${VER}.tar.gz
 curl -fLO https://github.com/AmShaegar-dev/servpanel/releases/download/v${VER}/servpanel-${VER}.tar.gz.sha256
 sha256sum -c servpanel-${VER}.tar.gz.sha256
@@ -1088,7 +1088,7 @@ bash /root/servpanel-${VER}/upgrade.sh
 node -p "require('/root/servpanel/package.json').version"
 ```
 
-Должно вывести `3.3.164`. Хеш архива лежит рядом в файле `servpanel-3.3.164.tar.gz.sha256` — `sha256sum -c` проверит его автоматически. Если `curl` не установлен:
+Должно вывести `3.3.165`. Хеш архива лежит рядом в файле `servpanel-3.3.165.tar.gz.sha256` — `sha256sum -c` проверит его автоматически. Если `curl` не установлен:
 `apt update && apt install -y curl`.
 
 Если панель ставилась через git, можно дополнительно проверить локальные изменения:

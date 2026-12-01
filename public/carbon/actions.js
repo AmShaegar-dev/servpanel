@@ -2167,14 +2167,14 @@ async function carbonWarpPanel() {
     ? `Xray: ${st.xrayActive ? 'активен' : 'остановлен'} (${st.listenIp || '—'}:${st.listenPort || '—'}) · WARP: ${st.connected ? 'подключён' : 'не подключён'} · SOCKS: ${st.socksPort || '—'}`
     : 'WARP не установлен.';
   const rows = (st.services || []).map(s => {
-    const route = s.route || (s.id === 'gemini' ? 'direct' : (s.selected ? 'warp' : 'direct'));
+    const route = s.route || 'warp';
     const radio = (value, label) => `<label class="warp-radio" title="${label}"><input type="radio" name="warp-route-${escHtml(s.id)}" data-warp-route data-service-id="${escHtml(s.id)}" value="${value}" ${route === value ? 'checked' : ''}><span>${label}</span></label>`;
     return `<div class="warp-route-row"><span class="warp-service-name"><b>${escHtml(s.label)}</b>${s.overridden ? '<span class="tag">изменён</span>' : ''}<button class="row-action" data-warp-custom-edit="${escHtml(s.id)}" title="Редактировать сервис">${icon('edit')}</button>${s.overridden ? `<button class="row-action" data-warp-custom-reset="${escHtml(s.id)}" title="Сбросить к стандартным">${icon('refresh')}</button>` : ''}${s.custom ? `<button class="row-action" data-warp-custom-delete="${escHtml(s.id)}" title="Удалить сервис">${icon('trash')}</button>` : ''}</span>${radio('warp', 'В WARP')}${radio('direct', 'Напрямую')}${radio('off', 'Отключено')}</div>`;
   }).join('');
   modal.innerHTML = `<div class="modal-card modal-wide"><div class="modal-head"><div><div class="modal-title">WARP + Xray</div><div class="modal-sub">${escHtml(summary)}</div></div><button class="icon-btn" data-warp-close>✕</button></div>
     <div class="page-actions" style="flex-wrap:wrap"><button class="btn btn-primary" data-warp-action="power-on">Включить</button><button class="btn" data-warp-action="power-off">Остановить</button><button class="btn" data-warp-action="test">Проверить WARP</button><button class="btn" data-warp-custom>Сервисы</button></div>
-    <div class="donut-note" style="margin-top:12px">Слева — через WARP. По центру — напрямую с IP сервера (как Gemini). Справа — сервис отключён.</div>
-    <div class="page-actions" style="margin-top:12px"><button class="btn btn-sm" data-warp-preset="all-warp">Все в WARP</button><button class="btn btn-sm" data-warp-preset="v2">Gemini напрямую</button><button class="btn btn-sm" data-warp-preset="all-direct">Все напрямую</button><button class="btn btn-sm" data-warp-preset="all-off">Все отключить</button></div>
+    <div class="donut-note" style="margin-top:12px">Слева — через WARP. В центре — напрямую с IP сервера (только если Google считает этот IP «своим» регионом). Справа — сервис отключён. Кнопка «Проверить WARP» показывает выходной IP и регион, которым видит Google.</div>
+    <div class="page-actions" style="margin-top:12px"><button class="btn btn-sm" data-warp-preset="all-warp">Все в WARP</button><button class="btn btn-sm" data-warp-preset="v2">Всё AI в WARP</button><button class="btn btn-sm" data-warp-preset="all-direct">Все напрямую</button><button class="btn btn-sm" data-warp-preset="all-off">Все отключить</button></div>
     <div class="warp-route-table" style="margin-top:12px"><div class="warp-route-row head"><span>Сервис</span><span>В WARP</span><span>Напрямую</span><span>Отключено</span></div>${rows || '<div class="empty-row">Сервисы не найдены</div>'}</div>
     <div class="page-actions" style="margin-top:14px"><button class="btn btn-primary" data-warp-apply>Применить</button></div>
     <pre class="code" data-warp-out style="margin-top:14px;padding:12px;white-space:pre-wrap;max-height:36vh;overflow:auto">Готово</pre></div>`;
@@ -2189,7 +2189,7 @@ async function carbonWarpPanel() {
       if (mode === 'all-warp') x.checked = x.value === 'warp';
       else if (mode === 'all-direct') x.checked = x.value === 'direct';
       else if (mode === 'all-off') x.checked = x.value === 'off';
-      else if (mode === 'v2') x.checked = x.dataset.serviceId === 'gemini' ? x.value === 'direct' : x.value === 'warp';
+      else if (mode === 'v2') x.checked = x.value === 'warp';
     });
   }));
   modal.querySelector('[data-warp-custom]').addEventListener('click', () => {
@@ -2268,7 +2268,18 @@ async function carbonWarpPanel() {
         out.textContent = JSON.stringify(d, null, 2);
       } else if (a === 'test') {
         const d = await api('/api/warp/test', { method: 'POST', body: { socksPort: st.socksPort || '40000' } });
-        out.textContent = JSON.stringify(d, null, 2);
+        if (!d || d.ok === false) {
+          out.textContent = 'Ошибка: ' + ((d && d.error) || 'нет ответа');
+        } else {
+          out.textContent = [
+            'IP выхода WARP: ' + (d.ip || '?'),
+            'GeoIP: ' + ([d.country, d.city].filter(Boolean).join(', ') || '?') + (d.org ? ' (' + d.org + ')' : ''),
+            'Регион Google: ' + (d.googleCountry || 'не определён'),
+            '',
+            d.message || '',
+            d.geminiRisk ? 'Подсказка: переподключите WARP (Службы и DNS → WARP → Выключить/Включить) — выходной IP сменится.' : ''
+          ].filter(Boolean).join('\n');
+        }
       }
     } catch (e) { out.textContent = e.message; }
   }));
