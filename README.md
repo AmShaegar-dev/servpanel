@@ -155,7 +155,7 @@ sudo bash /tmp/servpanel-*/install.sh
 
 ```bash
 cd /tmp
-VER=3.3.162
+VER=3.3.163
 curl -4 -fL --connect-timeout 10 --max-time 180 \
   -o servpanel-${VER}.tar.gz \
   https://github.com/AmShaegar-dev/servpanel/releases/download/v${VER}/servpanel-${VER}.tar.gz
@@ -825,6 +825,7 @@ curl https://panel.example.com:9101/health
 * вариант 2: Google/Gemini → `direct`, AI → `warp`, остальное → `direct`;
 * AdGuard подменяет A-записи выбранных сервисов на публичный IP сервера, поэтому клиенты с DoH AdGuard попадают в Xray;
 * **правила AdGuard панель не записывает.** Готовый список `dnsrewrite` для выбранных сервисов и полный список из первой инструкции находятся на странице **«Инструкции»**. Скопируйте их в AdGuard Home → Filters → Custom filtering rules.
+* **Если AdGuard Home — системный резолвер этого же сервера**, Xray должен резолвить AI-домены своим DNS (`1.1.1.1`, `8.8.8.8`). Иначе `dnsrewrite` заворачивает домен на IP этого же сервера, и Xray соединяется сам с собой. Панель добавляет Xray DNS-блок при кнопке «Исправить» и при включении WARP/Xray.
 
 В карточке есть **чек-лист**: WARP установлен, WARP Connected, Xray active, маршрутизация, порт 443, SOCKS5 и выбранные сервисы. Кнопка **«Инструкции»** открывает полную страницу с командами для обоих вариантов, схемой работы, правилами AdGuard, проверкой и откатом.
 
@@ -1077,7 +1078,7 @@ Certbot не переписывает конфиг Nginx: панель сама 
 ```bash
 ssh root@IP_СЕРВЕРА
 cd /root
-VER=3.3.162
+VER=3.3.163
 curl -fLO https://github.com/AmShaegar-dev/servpanel/releases/download/v${VER}/servpanel-${VER}.tar.gz
 curl -fLO https://github.com/AmShaegar-dev/servpanel/releases/download/v${VER}/servpanel-${VER}.tar.gz.sha256
 sha256sum -c servpanel-${VER}.tar.gz.sha256
@@ -1086,7 +1087,7 @@ bash /root/servpanel-${VER}/upgrade.sh
 node -p "require('/root/servpanel/package.json').version"
 ```
 
-Должно вывести `3.3.162`. Хеш архива лежит рядом в файле `servpanel-3.3.162.tar.gz.sha256` — `sha256sum -c` проверит его автоматически. Если `curl` не установлен:
+Должно вывести `3.3.163`. Хеш архива лежит рядом в файле `servpanel-3.3.163.tar.gz.sha256` — `sha256sum -c` проверит его автоматически. Если `curl` не установлен:
 `apt update && apt install -y curl`.
 
 Если панель ставилась через git, можно дополнительно проверить локальные изменения:

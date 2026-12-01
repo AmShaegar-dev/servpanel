@@ -4013,6 +4013,19 @@ function adguardEditDns53(text, bindHosts) {
     return lines.slice(0, start + 1).concat(block, lines.slice(end)).join('\n');
 }
 
+// Xray должен резолвить домены своим DNS, иначе при AdGuard в роли
+// системного резолвера получается петля: AdGuard переписывает AI-домен на
+// IP этого же сервера, и Xray соединяется сам с собой.
+function xrayDnsPatch() {
+    const text = readTextSafe(XRAY_CONFIG);
+    if (!text) return null;
+    let cfg;
+    try { cfg = JSON.parse(text); } catch (e) { return null; }
+    if (cfg.dns && Array.isArray(cfg.dns.servers) && cfg.dns.servers.length) return { changed: false };
+    cfg.dns = { servers: ['1.1.1.1', '8.8.8.8'], queryStrategy: 'UseIPv4' };
+    return { changed: true, content: JSON.stringify(cfg, null, 2) + '\n' };
+}
+
 function setResolvedDns(text, dns) {
     const lines = String(text || '').split('\n');
     let sec = lines.findIndex(l => /^\[Resolve\]\s*$/.test(l));
@@ -4071,6 +4084,11 @@ function adguardApply53() {
         resolv,
         resolved: { active: resolvedActive, content: resolvedContent }
     };
+    const xrayPatch = xrayDnsPatch();
+    if (xrayPatch && xrayPatch.changed) {
+        try { fs.copyFileSync(XRAY_CONFIG, path.join(ADGUARD53_DIR, 'xray-config.json')); } catch (e) { /* ignore */ }
+    }
+    state.xray = xrayPatch ? { changed: !!xrayPatch.changed, existed: fs.existsSync(XRAY_CONFIG) } : null;
     fs.writeFileSync(ADGUARD53_STATE, JSON.stringify(state, null, 2), { mode: 0o600 });
 
     try {
@@ -4082,6 +4100,12 @@ function adguardApply53() {
         if (resolvedActive) {
             writeRootFile(resolvedPath, setResolvedDns(resolvedContent, '127.0.0.1'), '0644');
             sh('sudo', ['systemctl', 'restart', 'systemd-resolved']);
+            sh('sleep', ['1']);
+        }
+        if (xrayPatch && xrayPatch.changed) {
+            writeRootFile(XRAY_CONFIG, xrayPatch.content, '0640');
+            try { sh('sudo', ['chown', 'root:xray', XRAY_CONFIG]); } catch (e) { /* ignore */ }
+            sh('sudo', ['systemctl', 'restart', 'xray']);
             sh('sleep', ['1']);
         }
         sh('sudo', ['systemctl', 'start', 'AdGuardHome']);
@@ -4122,6 +4146,18 @@ function adguardRollback53() {
         if (state.resolved.active) {
             try { sh('sudo', ['systemctl', 'restart', 'systemd-resolved']); } catch (e) { /* ignore */ }
             sh('sleep', ['1']);
+        }
+    }
+    if (state.xray && state.xray.changed) {
+        const xb = path.join(ADGUARD53_DIR, 'xray-config.json');
+        if (fs.existsSync(xb)) {
+            try {
+                fs.copyFileSync(xb, XRAY_CONFIG);
+                fs.chmodSync(XRAY_CONFIG, 0o640);
+                sh('sudo', ['chown', 'root:xray', XRAY_CONFIG]);
+                sh('sudo', ['systemctl', 'restart', 'xray']);
+                sh('sleep', ['1']);
+            } catch (e) { /* ignore */ }
         }
     }
     try { sh('sudo', ['systemctl', 'start', 'AdGuardHome']); } catch (e) { /* ignore */ }
@@ -11256,6 +11292,16 @@ app.post('/api/warp/power', checkAuth, requireAdmin, (req, res) => {
             try { sh('sudo', ['systemctl', 'stop', 'xray'], { timeout: 20000 }); } catch (e) { /* ignore */ }
             try { sh('sudo', ['bash', '-c', "pkill -f '[x]ray run -config' || true"], { timeout: 10000 }); } catch (e) { /* ignore */ }
             try { sh('sleep', ['1']); } catch (e) { /* ignore */ }
+            // Свой DNS у Xray: иначе при AdGuard в роли системного резолвера
+            // dnsrewrite заворачивает AI-домены на этот же сервер и Xray
+            // соединяется сам с собой.
+            const xp = xrayDnsPatch();
+            if (xp && xp.changed) {
+                try {
+                    writeRootFile(XRAY_CONFIG, xp.content, '0640');
+                    sh('sudo', ['chown', 'root:xray', XRAY_CONFIG]);
+                } catch (e) { /* ignore */ }
+            }
             sh('sudo', ['systemctl', 'enable', '--now', 'xray'], { timeout: 30000 });
             sh('sudo', ['warp-cli', '--accept-tos', 'connect'], { timeout: 30000 });
         } else {
