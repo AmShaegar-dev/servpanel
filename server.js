@@ -2012,16 +2012,17 @@ keenetic.start();
 
 // Туннели AmneziaWG создаются через `awg-quick up`, но без `systemctl enable`
 // они не поднимаются после перезагрузки. Тогда AdGuard, забинженный на адрес
-// туннеля, не стартует, и сервер остаётся без DNS. Включаем и поднимаем всё,
-// что уже настроено в /etc/amnezia/amneziawg.
+// туннеля, не стартует, и сервер остаётся без DNS.
+//
+// Трогаем только awg0 (клиентский вход) и awg1 (каскад). Резервные awg2+
+// не включаем и не поднимаем: их запускает резервирование, а принудительный
+// старт может дать два интерфейса с одним адресом и сломать чужой каскад.
 function ensureAwgUnits() {
     if (TEST_MODE || DEMO_MODE || NO_SYSTEM()) return;
-    let files = [];
-    try { files = fs.readdirSync(AWG_CONF_DIR); } catch (e) { return; }
-    for (const f of files) {
-        const m = /^(awg\d+)\.conf$/.exec(f);
-        if (!m) continue;
-        const unit = 'awg-quick@' + m[1];
+    for (const name of ['awg0', 'awg1']) {
+        const conf = path.join(AWG_CONF_DIR, name + '.conf');
+        try { if (!fs.existsSync(conf)) continue; } catch (e) { continue; }
+        const unit = 'awg-quick@' + name;
         try { sh('sudo', ['systemctl', 'enable', unit], { timeout: 30000 }); } catch (e) { /* ignore */ }
         try {
             if (isActive(unit) !== 'active') sh('sudo', ['systemctl', 'start', unit], { timeout: 60000 });
