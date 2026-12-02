@@ -7630,10 +7630,20 @@ function stripIpv6Address(text) {
     if (ipv6Enabled()) return text;
     return String(text || '').split(/\r?\n/).map(l => {
         const m = l.match(/^(\s*Address\s*=\s*)(.*)$/i);
-        if (!m) return l;
-        const keep = m[2].split(',').map(s => s.trim()).filter(Boolean)
-            .filter(a => /^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(a));
-        return keep.length ? m[1] + keep.join(', ') : '';
+        if (m) {
+            const keep = m[2].split(',').map(s => s.trim()).filter(Boolean)
+                .filter(a => /^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(a));
+            return keep.length ? m[1] + keep.join(', ') : '';
+        }
+        // IPv6 в AllowedIPs при выключенном IPv6 заставляет awg-quick лезть
+        // в ip -6 и падать с «IPv6 is disabled on nexthop device».
+        const a = l.match(/^(\s*AllowedIPs\s*=\s*)(.*)$/i);
+        if (a) {
+            const keep = a[2].split(',').map(s => s.trim()).filter(Boolean)
+                .filter(x => /^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(x));
+            return keep.length ? a[1] + keep.join(', ') : l;
+        }
+        return l;
     }).filter(Boolean).join('\n');
 }
 
@@ -8432,9 +8442,9 @@ app.post('/api/cascade/repair', checkAuth, requireAdmin, async (req, res) => {
     const conf = existingCascadeConf();
     if (!conf) return res.status(400).json({ error: 'Туннель не настроен: сначала нажмите «Настроить каскад»' });
     const role = cascadeRole();
+    const before = readTextSafe(conf);
     try {
         // 1. Чистим конфиг: Table = off, без DNS и IPv6, параметры обфускации.
-        const before = readTextSafe(conf);
         const after = stripIpv6Address(prepareCascadeConf(before, 'awg0'));
         if (after !== before) writeRootFile(conf, after, '0600');
 
@@ -8474,6 +8484,14 @@ app.post('/api/cascade/repair', checkAuth, requireAdmin, async (req, res) => {
         }
         sh('sudo', ['systemctl', 'restart', 'awg-quick@awg1']);
         try { sh('sleep', ['2']); } catch (e) { /* ignore */ }
+        // Проверяем, что туннель реально поднялся. Раньше битый конфиг
+        // (например, без Table = off) ронял awg-quick, а панель показывала
+        // «готово» и оставляла сервер без каскада.
+        const ifaceOk = /awg1/.test(String(shTry('ip', ['-br', 'addr', 'show', 'awg1']) || ''));
+        if (isActive('awg-quick@awg1') !== 'active' || !ifaceOk) {
+            const tail = String(shTry('journalctl', ['-u', 'awg-quick@awg1', '-n', '8', '--no-pager']) || '').trim();
+            throw new Error('awg1 не поднялся после применения конфига. ' + tail.slice(-600));
+        }
         let ifaces = [];
         try {
             const mangle = rootShTry('iptables', ['-t', 'mangle', '-S', 'PREROUTING']);
@@ -8484,7 +8502,13 @@ app.post('/api/cascade/repair', checkAuth, requireAdmin, async (req, res) => {
         auditLog(req, 'Каскад пересобран (' + plan.source + '): awg1 -> ' + plan.raw);
         res.json({ success: true, role, endpoint: plan.raw, endpointSource: plan.source, ifaces, output: r.out, details: cascadeDetails() });
     } catch (e) {
-        res.status(500).json({ error: 'Не удалось пересобрать каскад: ' + (e.message || 'неизвестно') });
+        // Откат: возвращаем прежний конфиг и поднимаем туннель, чтобы
+        // «исправление» не оставляло сервер без каскада.
+        try {
+            writeRootFile(conf, before || '', '0600');
+            sh('sudo', ['systemctl', 'restart', 'awg-quick@awg1']);
+        } catch (e2) { /* ignore */ }
+        res.status(500).json({ error: 'Не удалось пересобрать каскад: ' + (e.message || 'неизвестно') + ' (конфиг восстановлен)' });
     }
 });// Конфиг транзитного туннеля (awg1.conf) — чтение/запись
 // Состояние второй панели для мастера: версия, AWG, адрес.
