@@ -8483,12 +8483,15 @@ app.post('/api/cascade/repair', checkAuth, requireAdmin, async (req, res) => {
                 : 'В awg1.conf нет публичного адреса входа.' });
         }
         sh('sudo', ['systemctl', 'restart', 'awg-quick@awg1']);
-        try { sh('sleep', ['2']); } catch (e) { /* ignore */ }
-        // Проверяем, что туннель реально поднялся. Раньше битый конфиг
-        // (например, без Table = off) ронял awg-quick, а панель показывала
-        // «готово» и оставляла сервер без каскада.
-        const ifaceOk = /awg1/.test(String(shTry('ip', ['-br', 'addr', 'show', 'awg1']) || ''));
-        if (isActive('awg-quick@awg1') !== 'active' || !ifaceOk) {
+        // Даём awg-quick до 8 секунд: на медленных хостах интерфейс
+        // появляется не мгновенно, и ложный откат ломал бы рабочий конфиг.
+        let tunnelOk = false;
+        for (let i = 0; i < 4; i++) {
+            try { sh('sleep', ['2']); } catch (e) { /* ignore */ }
+            const ifaceOk = /awg1/.test(String(shTry('ip', ['-br', 'addr', 'show', 'awg1']) || ''));
+            if (isActive('awg-quick@awg1') === 'active' && ifaceOk) { tunnelOk = true; break; }
+        }
+        if (!tunnelOk) {
             const tail = String(shTry('journalctl', ['-u', 'awg-quick@awg1', '-n', '8', '--no-pager']) || '').trim();
             throw new Error('awg1 не поднялся после применения конфига. ' + tail.slice(-600));
         }
@@ -8503,12 +8506,15 @@ app.post('/api/cascade/repair', checkAuth, requireAdmin, async (req, res) => {
         res.json({ success: true, role, endpoint: plan.raw, endpointSource: plan.source, ifaces, output: r.out, details: cascadeDetails() });
     } catch (e) {
         // Откат: возвращаем прежний конфиг и поднимаем туннель, чтобы
-        // «исправление» не оставляло сервер без каскада.
-        try {
-            writeRootFile(conf, before || '', '0600');
-            sh('sudo', ['systemctl', 'restart', 'awg-quick@awg1']);
-        } catch (e2) { /* ignore */ }
-        res.status(500).json({ error: 'Не удалось пересобрать каскад: ' + (e.message || 'неизвестно') + ' (конфиг восстановлен)' });
+        // «исправление» не оставляло сервер без каскада. Пустой/нечитаемый
+        // прежний конфиг не затираем — иначе можно потерять рабочий файл.
+        if (before && before.trim()) {
+            try {
+                writeRootFile(conf, before, '0600');
+                sh('sudo', ['systemctl', 'restart', 'awg-quick@awg1']);
+            } catch (e2) { /* ignore */ }
+        }
+        res.status(500).json({ error: 'Не удалось пересобрать каскад: ' + (e.message || 'неизвестно') + (before && before.trim() ? ' (конфиг восстановлен)' : '') });
     }
 });// Конфиг транзитного туннеля (awg1.conf) — чтение/запись
 // Состояние второй панели для мастера: версия, AWG, адрес.
