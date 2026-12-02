@@ -2010,6 +2010,26 @@ const keenetic = createKeenetic({
 keenetic.registerRoutes(app);
 keenetic.start();
 
+// Туннели AmneziaWG создаются через `awg-quick up`, но без `systemctl enable`
+// они не поднимаются после перезагрузки. Тогда AdGuard, забинженный на адрес
+// туннеля, не стартует, и сервер остаётся без DNS. Включаем и поднимаем всё,
+// что уже настроено в /etc/amnezia/amneziawg.
+function ensureAwgUnits() {
+    if (TEST_MODE || DEMO_MODE || NO_SYSTEM()) return;
+    let files = [];
+    try { files = fs.readdirSync(AWG_CONF_DIR); } catch (e) { return; }
+    for (const f of files) {
+        const m = /^(awg\d+)\.conf$/.exec(f);
+        if (!m) continue;
+        const unit = 'awg-quick@' + m[1];
+        try { sh('sudo', ['systemctl', 'enable', unit], { timeout: 30000 }); } catch (e) { /* ignore */ }
+        try {
+            if (isActive(unit) !== 'active') sh('sudo', ['systemctl', 'start', unit], { timeout: 60000 });
+        } catch (e) { /* ignore */ }
+    }
+}
+setTimeout(() => { try { ensureAwgUnits(); } catch (e) { /* ignore */ } }, 3000);
+
 // ---------------------------------------------------------------------------
 // Сбор истории трафика
 // ---------------------------------------------------------------------------
@@ -4068,6 +4088,20 @@ function setResolvedDns(text, dns) {
     }
     if (dnsIdx >= 0) lines[dnsIdx] = 'DNS=' + dns;
     else lines.splice(sec + 1, 0, 'DNS=' + dns);
+    // В resolved.conf не должно быть второго DNS=: он перекрывает первый и
+    // уводит системный резолвер мимо AdGuard. Лишние строки комментируем.
+    for (let i = sec + 1; i < lines.length; i++) {
+        if (/^\[/.test(lines[i])) break;
+        if (i !== dnsIdx && /^\s*DNS\s*=/.test(lines[i])) {
+            lines[i] = '# ' + lines[i].trim() + '  # отключено панелью (дубль DNS)';
+        }
+    }
+    // Запасные резолверы: если AdGuard не поднялся (например, не встал туннель),
+    // система не должна оставаться без DNS вовсе.
+    if (!lines.some(l => /^\s*FallbackDNS\s*=/.test(l))) {
+        const at = lines.findIndex((l, i) => i > sec && /^\s*#?\s*DNS\s*=/.test(l));
+        lines.splice(at >= 0 ? at + 1 : sec + 2, 0, 'FallbackDNS=1.1.1.1 8.8.8.8');
+    }
     return lines.join('\n');
 }
 
@@ -4114,6 +4148,24 @@ function adguardApply53() {
         try { fs.copyFileSync(XRAY_CONFIG, path.join(ADGUARD53_DIR, 'xray-config.json')); } catch (e) { /* ignore */ }
     }
     state.xray = xrayPatch ? { changed: !!xrayPatch.changed, existed: fs.existsSync(XRAY_CONFIG) } : null;
+
+    // AdGuard биндится на адрес туннеля. Если интерфейс не поднят (частая
+    // ситуация после перезагрузки), AdGuard не стартует, а система остаётся
+    // без DNS. Поднимаем/включаем туннель и ставим AdGuard после него.
+    const dropInDir = '/etc/systemd/system/AdGuardHome.service.d';
+    const dropInFile = path.join(dropInDir, 'servpanel-tunnel.conf');
+    state.dropIn = { created: false, file: dropInFile };
+    try {
+        sh('sudo', ['systemctl', 'enable', '--now', 'awg-quick@awg0'], { timeout: 60000 });
+    } catch (e) { /* интерфейс мог быть поднят иначе */ }
+    try {
+        sh('sudo', ['mkdir', '-p', dropInDir]);
+        writeRootFile(dropInFile,
+            '[Unit]\nAfter=network-online.target awg-quick@awg0.service\nWants=awg-quick@awg0.service\n', '0644');
+        sh('sudo', ['systemctl', 'daemon-reload']);
+        state.dropIn.created = true;
+    } catch (e) { /* ignore */ }
+
     fs.writeFileSync(ADGUARD53_STATE, JSON.stringify(state, null, 2), { mode: 0o600 });
 
     try {
@@ -4187,6 +4239,12 @@ function adguardRollback53() {
     }
     try { sh('sudo', ['systemctl', 'start', 'AdGuardHome']); } catch (e) { /* ignore */ }
     sh('sleep', ['1']);
+    if (state.dropIn && state.dropIn.created && state.dropIn.file) {
+        try {
+            fs.unlinkSync(state.dropIn.file);
+            sh('sudo', ['systemctl', 'daemon-reload']);
+        } catch (e) { /* ignore */ }
+    }
     try { fs.rmSync(ADGUARD53_DIR, { recursive: true, force: true }); } catch (e) { /* ignore */ }
     return { success: true, restoredPort: state.oldPort || 0, restoredBind: state.oldBind || [] };
 }
@@ -11344,6 +11402,9 @@ app.post('/api/warp/power', checkAuth, requireAdmin, (req, res) => {
     if (TEST_MODE || DEMO_MODE) return res.json({ success: true, enabled: enable, demo: true });
     try {
         if (enable) {
+            // VLESS-сервис панели и прозрачный AI-прокси оба слушают 443.
+            // Для схемы WARP нужен прозрачный прокси, поэтому VLESS убираем.
+            try { sh('sudo', ['systemctl', 'disable', '--now', 'servpanel-xray'], { timeout: 20000 }); } catch (e) { /* ignore */ }
             // Убираем осиротевшие процессы xray от прошлых запусков:
             // иначе они копятся и каждый ест память/CPU.
             try { sh('sudo', ['systemctl', 'stop', 'xray'], { timeout: 20000 }); } catch (e) { /* ignore */ }

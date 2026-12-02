@@ -53,6 +53,14 @@ apt-get install -y curl gnupg lsb-release ca-certificates unzip iproute2 python3
 # Порт Xray не должен быть занят чужой службой (Telemt, nginx, MTProto).
 # Свой Xray на этом порту разрешён — его мы всё равно перезапустим.
 PORT_LINE="$(ss -ltnp 2>/dev/null | grep -E "[:.]${WARP_LISTEN_PORT}[[:space:]]" || true)"
+# VLESS-сервис панели (servpanel-xray) тоже слушает 443. Для WARP-схемы нужен
+# прозрачный прокси, поэтому VLESS останавливаем и снимаем с автозапуска.
+if [ -n "$PORT_LINE" ] && printf '%s' "$PORT_LINE" | grep -q 'servpanel-xray'; then
+    echo "Порт ${WARP_LISTEN_PORT} занят servpanel-xray (VLESS). Останавливаю и отключаю его."
+    systemctl disable --now servpanel-xray >/dev/null 2>&1 || true
+    sleep 1
+    PORT_LINE="$(ss -ltnp 2>/dev/null | grep -E "[:.]${WARP_LISTEN_PORT}[[:space:]]" || true)"
+fi
 if [ -n "$PORT_LINE" ] && ! printf '%s' "$PORT_LINE" | grep -q 'xray'; then
     echo "ERROR: порт ${WARP_LISTEN_PORT} уже занят:"
     printf '%s\n' "$PORT_LINE" | sed 's/^/  /'
